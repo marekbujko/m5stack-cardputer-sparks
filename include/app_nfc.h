@@ -9,5 +9,5 @@ void handleNfcApp(const Keyboard_Class::KeysState& status);
 bool closeNfcHelp();
 bool isNfcHelpVisible();
 // 截图功能名：main / history / detail / rename / emulate / help
-// History/Detail `e`：Ultralight/NTAG 完整 UID+dump 模拟；Reader `e`：默认 NDEF 文本
+// History/Detail `e`：Type2 完整 dump，或无法解密时仅 UID；Reader `e`：默认 NDEF 文本
 void getNfcShotFeature(char* out, size_t out_len);

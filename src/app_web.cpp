@@ -3310,12 +3310,15 @@ static void drawBakeDoneTip(const int baked) {
 }
 
 // M5GFX 烘焙 PNG → RGB565（写入 LittleFS，供固件与拉取脚本使用）
+// ?new=1：跳过设备上已有有效 .rgb565 的 PNG
 static void handleBakeRgb565() {
-    const int n = bakeAllPngIconsToRgb565();
+    const bool only_new = g_server.hasArg("new");
+    int skipped = 0;
+    const int n = bakeAllPngIconsToRgb565(only_new, &skipped);
     drawBakeDoneTip(n);
 
-    char buf[48];
-    snprintf(buf, sizeof(buf), "{\"ok\":true,\"baked\":%d}", n);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "{\"ok\":true,\"baked\":%d,\"skipped\":%d}", n, skipped);
     g_server.send(200, "application/json", buf);
 
     // 稍停让结果可读，再整页重绘 Config（含 header）

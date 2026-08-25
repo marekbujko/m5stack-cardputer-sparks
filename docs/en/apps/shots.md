@@ -215,14 +215,6 @@ Device captures (`Fn+s`), sorted by filename.
 <figcaption>app_exi2c_nfc_history.png</figcaption>
 </figure>
 <figure class="shot-item">
-<img src="/shots/app_exi2c_nfc_main.png" alt="app_exi2c_nfc_main.png" />
-<figcaption>app_exi2c_nfc_main.png</figcaption>
-</figure>
-<figure class="shot-item">
-<img src="/shots/app_exi2c_nfc_read.png" alt="app_exi2c_nfc_read.png" />
-<figcaption>app_exi2c_nfc_read.png</figcaption>
-</figure>
-<figure class="shot-item">
 <img src="/shots/app_exi2c_nfc_write.png" alt="app_exi2c_nfc_write.png" />
 <figcaption>app_exi2c_nfc_write.png</figcaption>
 </figure>
@@ -241,6 +233,26 @@ Device captures (`Fn+s`), sorted by filename.
 <figure class="shot-item">
 <img src="/shots/app_exi2c_nfc_write_uid.png" alt="app_exi2c_nfc_write_uid.png" />
 <figcaption>app_exi2c_nfc_write_uid.png</figcaption>
+</figure>
+<figure class="shot-item">
+<img src="/shots/exi2c_nfc_main_menu.png" alt="exi2c_nfc_main_menu.png" />
+<figcaption>exi2c_nfc_main_menu.png</figcaption>
+</figure>
+<figure class="shot-item">
+<img src="/shots/exi2c_nfc_read_done.png" alt="exi2c_nfc_read_done.png" />
+<figcaption>exi2c_nfc_read_done.png</figcaption>
+</figure>
+<figure class="shot-item">
+<img src="/shots/exi2c_nfc_read_ready.png" alt="exi2c_nfc_read_ready.png" />
+<figcaption>exi2c_nfc_read_ready.png</figcaption>
+</figure>
+<figure class="shot-item">
+<img src="/shots/exi2c_nfc_write_done.png" alt="exi2c_nfc_write_done.png" />
+<figcaption>exi2c_nfc_write_done.png</figcaption>
+</figure>
+<figure class="shot-item">
+<img src="/shots/exi2c_nfc_write_wait.png" alt="exi2c_nfc_write_wait.png" />
+<figcaption>exi2c_nfc_write_wait.png</figcaption>
 </figure>
 
 <figure class="shot-item">

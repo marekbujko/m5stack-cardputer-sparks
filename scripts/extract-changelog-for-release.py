@@ -11,7 +11,7 @@ CHANGELOG = ROOT / "CHANGELOG.md"
 
 
 def extract_section(tag: str, text: str) -> str | None:
-    """匹配 `## … — v1.13` 标题，取到下一个 `---` 分隔线之前。"""
+    """匹配 `## … — v1.14` 标题，取到下一个 `---` 分隔线之前。"""
     if not tag.startswith("v"):
         tag = f"v{tag}"
 

@@ -8,13 +8,16 @@ Open from: main menu `e` → [Grove](./ex-i2c) `4` / `n`
 
 ## Screenshots
 
-**Reader / Dump**
+**Hub / Reader / Dump**
 
 <div class="shot-row">
 
-![nfc-main](/shots/app_exi2c_nfc_main.png)
-![nfc-read](/shots/app_exi2c_nfc_read.png)
+![nfc-main](/shots/exi2c_nfc_main_menu.png)
+![nfc-read](/shots/exi2c_nfc_read_ready.png)
+![nfc-done](/shots/exi2c_nfc_read_done.png)
 ![nfc-dump](/shots/app_exi2c_nfc_dump.png)
+![nfc-write_wait](/shots/exi2c_nfc_write_wait.png)
+![nfc-write_done](/shots/exi2c_nfc_write_done.png)
 
 </div>
 
@@ -64,13 +67,17 @@ On enter the Unit is initialized; failure shows `unit begin failed`. Do not shar
 
 ## Views
 
+NFC opens on the **main Hub**. Press `r` / `w` / `l` / `e` for Read, Write, History, Emulate. Write and Emulation **open only from the Hub** (wizard: saved card or custom).
+
 | View | Role |
 |------|------|
+| Hub | Left module status; right tiles: `r` READ / `w` WRITE / `l` LIST / `e` EMU |
 | Reader | Left status icon; right UID / ATQA/SAK / type / USR/TOT; `blk` grid aligned with the bar (green=ok / red=fail); dump pages list readable blocks only |
 | History | Up to 12 recent reads (GPS-style list + scrollbar) |
-| Detail | Full record; write back or emulate |
+| Detail | Full record |
 | Rename | Edit a history name |
-| Emulation | Default NDEF text tag, or full Type2 clone from history |
+| Write | From Hub `w`: pick a saved card or custom (type / UID / text), then tap to write |
+| Emulation | From Hub `e`: clone a stored Type2 card, or a custom NDEF text tag |
 
 ## Shortcuts
 
@@ -79,14 +86,15 @@ Full list: `h` Help (multi-page).
 | Key | Action |
 |-----|--------|
 | `h` | Help |
-| `r` | Reader: scan until a card is found; History: rename selection |
-| `w` | Write current payload to a card (also from Detail) |
-| `o` | Toggle “save reads to history” |
-| `l` | Open / close History |
-| `e` | Reader: default NDEF text emulate; History / Detail: emulate selected record (UID + full dump); again to leave |
-| ↑ ↓ etc. | Page Reader dump; select History row |
+| Hub `r` / `w` / `l` / `e` | Enter READ / WRITE / LIST / EMU |
+| Reader `r` | Scan until a card is found |
+| Reader `o` | Toggle “save reads to history” |
+| History `r` | Rename selection |
+| History `Bksp` | Delete selection |
+| ↑ ↓ etc. | Page Reader dump; select / page History or Detail |
 | `Enter` | History → Detail |
-| `ESC` | Emulation / Detail → History → Reader (then back to Grove) |
+| During write / emu `w` / `e` | Leave write session / leave emulation |
+| `ESC` | Step back toward Hub; from Hub leave to Grove |
 
 Default write payload is `Cardputer NFC` (NDEF Text). Reads / writes fail on protected sectors without the right keys.
 
@@ -102,13 +110,14 @@ The status line and the `key` row both show this result, and it is stored in His
 
 ## Emulation limits
 
-- **Supported**: MIFARE Ultralight family and NTAG 2xx (Type 2). Reads store a full page image; History / Detail `e` replays the original UID + memory.
-- **Not supported**: MIFARE Classic / Plus / DESFire (library listener is Type 2 only). Those records show `type not emulatable`.
+- **Supported**: MIFARE Ultralight family and NTAG 2xx (Type 2). Reads store a full page image; Hub `e` can replay a history card’s UID + memory.
+- **Not supported**: MIFARE Classic / Plus / DESFire (library listener is Type 2 only). Those records show `type not emulatable` (UID-only emu with a tip is possible).
 
 ## Usage
 
-1. Plug Unit NFC into the left Grove; main menu `e` → `n` (or `4`).  
-2. Press `r` and hold a card; inspect UID / type / key probe / NDEF, arrows for dump pages.  
-3. `o` controls auto-history; `l` to browse, `Enter` for detail, `r` rename, `w` write back, `e` emulate.  
-4. Reader `e` starts the default text tag; History / Detail `e` clones a stored Type2 card; `e` or `ESC` leaves emulation.  
-5. Leaving the App stops scan / emulation and releases I2C.
+1. Plug Unit NFC into the left Grove; main menu `e` → `n` (or `4`) to open the **NFC Hub**.  
+2. **Enter every sub-module from the Hub only**: `r` read, `w` write, `l` history, `e` emulate.  
+3. Hub `r` opens Reader and arms scanning; tap a card, then check UID / type / key probe / NDEF; arrows page the dump; `o` toggles auto-history.  
+4. Hub `l` browses history; `Enter` for detail, `r` rename, `Bksp` delete; `ESC` returns to Hub.  
+5. Hub `w` / `e` starts the write or emulate wizard (saved card or custom type / UID / text); finish with `w` / `e` or `ESC` back to Hub.  
+6. Leaving the App stops scan / emulation and releases I2C.

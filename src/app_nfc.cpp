@@ -22,7 +22,8 @@ using namespace m5::nfc::a;
 using namespace m5::nfc::a::mifare;
 
 enum class NfcView {
-    MAIN,
+    HUB,
+    MAIN, // Read
     HISTORY,
     DETAIL,
     RENAME,
@@ -54,6 +55,11 @@ enum class WriteSessionState : uint8_t {
     Busy,  // 正在写入
     Ok,
     Fail,
+};
+
+enum class WriteKind : uint8_t {
+    Type2 = 0,
+    Classic = 1,
 };
 
 struct NfcDumpRow {
@@ -109,6 +115,8 @@ static constexpr char kDefaultWritePayload[] = "Cardputer NFC";
 static constexpr char kDefaultEmuUid[] = "04:43:41:52:44:50:54";
 static constexpr size_t NFC_EMU_MEMORY_MAX = 1024; // NTAG216 ≈ 924B
 static constexpr uint8_t NFC_CLASSIC_PROBE_BLOCK = 4; // sector 1 block 0
+static constexpr uint32_t NFC_BKSP_REPEAT_DELAY_MS = 340;
+static constexpr uint32_t NFC_BKSP_REPEAT_RATE_MS = 70;
 static constexpr int NFC_BLK_CELL_MIN = 4;
 static constexpr int NFC_BLK_CELL_MAX = 7;
 static constexpr int NFC_BLK_GAP = 1;
@@ -118,6 +126,10 @@ static constexpr int NFC_ICON_H = 45;
 static constexpr int NFC_OVERVIEW_EDGE = 10;   // 概览页距边 ≥10px
 static constexpr int NFC_LEFT_COL_W = 66;      // 左侧加宽，图标栏内居中
 static constexpr int NFC_LEFT_RIGHT_GAP = 18; // 左栏与右栏间距
+static constexpr int NFC_HUB_PANEL_GAP = 10;  // Hub 左右区间距
+static constexpr uint32_t NFC_HUB_PRESS_MS = 200;
+static constexpr uint32_t NFC_MODULE_POLL_MS = 1000; // 模块在位探测间隔
+static constexpr uint8_t NFC_I2C_ADDR = 0x50;        // Unit NFC / ST25R3916
 static constexpr int NFC_KV_GAP = 6;
 static constexpr int NFC_KV_ROW_GAP = 5;       // USR/BLOCK/NDEF 间隔
 static constexpr int NFC_TYPE_ROW_GAP = 10;    // Auth Error+类型 与上下间距
@@ -143,8 +155,12 @@ int g_help_page = 0;
 bool g_read_scanning = false;
 bool g_emulation_on = false;
 bool g_emu_from_record = false;
-NfcView g_view = NfcView::MAIN;
-NfcView g_emu_return_view = NfcView::MAIN;
+bool g_emu_uid_only = false; // 无 dump / 无法解密时仅模拟 UID
+NfcView g_view = NfcView::HUB;
+NfcView g_emu_return_view = NfcView::HUB;
+char g_hub_press_key = 0; // r/w/l/e 按下反馈
+uint32_t g_hub_press_ms = 0;
+uint32_t g_module_poll_ms = 0;
 NfcWizardMode g_wizard = NfcWizardMode::None;
 NfcOperation g_operation = NfcOperation::NONE;
 bool g_record_on_read = true;
@@ -183,12 +199,20 @@ String g_emu_uid = kDefaultEmuUid;
 String g_emu_payload = kDefaultWritePayload;
 int g_emu_edit_cursor = 0;
 std::vector<uint8_t> g_write_memory;
-String g_write_show_uid = "--";
+std::vector<uint8_t> g_write_valid; // 1 = 尝试写该 page/block；空=全部可写
+WriteKind g_write_kind = WriteKind::Type2;
+bool g_write_uid_pages = false; // Type2 写 page0..2 / Classic 写 blk0（CUID）
+String g_write_src_uid = "--";  // 待写镜像 / 源卡号
+String g_write_dst_uid = "--";  // 贴上的目标卡号（写入前）
+String g_write_show_uid = "--"; // 当前页主显 UID（等待=源，贴卡后=目标）
 String g_write_show_type = "--";
 String g_write_show_line = "--"; // tech / payload / dump 标签
 WriteSessionState g_write_state = WriteSessionState::Idle;
 String g_write_ok_msg = "write ok";
 bool g_store_loaded = false;
+bool g_bksp_repeat = false;
+uint32_t g_bksp_since_ms = 0;
+uint32_t g_bksp_last_ms = 0;
 
 // 交互过程 + 往复数据日志（可滚动）
 static constexpr int NFC_LOG_MAX = 32;
@@ -202,6 +226,12 @@ int g_log_scroll = 0; // 0 = 显示最新
 static void drawNfcApp();
 static void rebuildBlockStatusFromRows();
 static const char* nfcTechLabel(Type t);
+static bool wizardIsWrite();
+static bool parseUidHex(const String& hex, uint8_t* out, uint8_t& out_len);
+static void activateHubKey(char key);
+static bool hasReadContent();
+static void enterReadView();
+static bool isNfcHomeView(NfcView v);
 
 static bool writeU16(File& file, const uint16_t value) {
     return file.write(reinterpret_cast<const uint8_t*>(&value), sizeof(value)) == sizeof(value);
@@ -797,8 +827,14 @@ static bool readCardData(PICC& picc, String& out) {
     return true;
 }
 
-// Type2：从 CC(page3) 写到 lastUser（不写 UID 页）；按物理卡容量截断。
-static bool writeType2Image(const PICC& picc, const std::vector<uint8_t>& mem) {
+static void writeClassicUidBlock(uint8_t blk0[16], const uint8_t* uid, const uint8_t uid_len,
+                                 const String& meta1);
+static bool classicBlk0BccOk(const uint8_t blk0[16]);
+static void patchClassicUidOntoBlk0(uint8_t target_blk0[16], const uint8_t src_blk0[16]);
+
+// Type2：按 valid 掩码写；可选写 UID 页（magic/CUID 类）；单页失败跳过继续。
+static bool writeType2Image(const PICC& picc, const std::vector<uint8_t>& mem,
+                            const std::vector<uint8_t>& valid, const bool write_uid) {
     if (!picc.supportsNFC() || mem.size() < 16) {
         pushLog("> need Type2 image");
         return false;
@@ -808,23 +844,175 @@ static bool writeType2Image(const PICC& picc, const std::vector<uint8_t>& mem) {
     const uint16_t last_user = picc.lastUserBlock();
     const uint16_t end =
         min(min(mem_pages, card_pages), static_cast<uint16_t>(last_user + 1u));
-    // page 0..2 = UID（只读）；从 CC 起写
     constexpr uint16_t kCcPage = 3;
+    auto pageWanted = [&](const uint16_t page) -> bool {
+        if (!valid.empty()) {
+            return page < valid.size() && valid[page] != 0;
+        }
+        return page >= kCcPage;
+    };
+
+    uint16_t ok_n = 0;
+    uint16_t fail_n = 0;
+    uint16_t skip_n = 0;
+
+    if (write_uid) {
+        const uint16_t uid_end = min<uint16_t>(3, end);
+        pushLogf("> TX UID pages 0..%u", uid_end > 0 ? uid_end - 1 : 0);
+        for (uint16_t page = 0; page < uid_end; ++page) {
+            if (!pageWanted(page)) {
+                ++skip_n;
+                continue;
+            }
+            const uint8_t* p = mem.data() + static_cast<size_t>(page) * 4u;
+            pushLogf("> TX write4 p%u %s", page, bytesToHex(p, 4).c_str());
+            if (!g_nfc_a.write4(static_cast<uint8_t>(page), p, 4, false)) {
+                pushLogf("> TX p%u skip", page);
+                ++fail_n;
+            } else {
+                ++ok_n;
+            }
+        }
+    }
+
     if (end <= kCcPage) {
-        pushLog("> no writable pages");
-        return false;
+        pushLogf("> TX done ok=%u fail=%u", ok_n, fail_n);
+        return ok_n > 0;
     }
     pushLogf("> TX pages %u..%u", kCcPage, end - 1);
     for (uint16_t page = kCcPage; page < end; ++page) {
+        if (!pageWanted(page)) {
+            ++skip_n;
+            continue;
+        }
         const uint8_t* p = mem.data() + static_cast<size_t>(page) * 4u;
         pushLogf("> TX write4 p%u %s", page, bytesToHex(p, 4).c_str());
         if (!g_nfc_a.write4(static_cast<uint8_t>(page), p, 4)) {
-            pushLog("> TX write fail");
+            pushLogf("> TX p%u skip", page);
+            ++fail_n;
+            continue;
+        }
+        ++ok_n;
+    }
+    pushLogf("> TX done ok=%u fail=%u skip=%u", ok_n, fail_n, skip_n);
+    return ok_n > 0;
+}
+
+// Classic / CUID：全程默认密钥 FFFFFFFFFFFF（先 KeyA，再 KeyB）。
+// 先写数据块，最后写 blk0；blk0 以目标卡为底只改 UID+BCC，并校验 BCC。
+static bool authClassicDefault(PICC& picc, const uint8_t block) {
+    if (g_nfc_a.mifareClassicAuthenticateA(block, classic::DEFAULT_KEY)) {
+        return true;
+    }
+    g_nfc_a.reactivate(picc);
+    if (g_nfc_a.mifareClassicAuthenticateB(block, classic::DEFAULT_KEY)) {
+        return true;
+    }
+    g_nfc_a.reactivate(picc);
+    return false;
+}
+
+static bool writeClassicImage(PICC& picc, const std::vector<uint8_t>& mem,
+                              const std::vector<uint8_t>& valid) {
+    if (!picc.isMifareClassic() || mem.size() < 16) {
+        pushLog("> need Classic/CUID tag");
+        return false;
+    }
+    const uint16_t mem_blocks = static_cast<uint16_t>(mem.size() / 16u);
+    const uint16_t card_blocks = picc.blocks > 0 ? picc.blocks : mem_blocks;
+    const uint16_t end = min(mem_blocks, card_blocks);
+    uint16_t ok_n = 0;
+    uint16_t fail_n = 0;
+    uint16_t skip_n = 0;
+    pushLog("> TX auth key FFFFFFFFFFFF");
+
+    auto wantBlock = [&](const uint16_t block) -> bool {
+        if (isClassicTrailer(block)) {
             return false;
         }
+        if (!valid.empty() && (block >= valid.size() || valid[block] == 0)) {
+            return false;
+        }
+        return true;
+    };
+
+    auto writeOne = [&](const uint16_t block, const uint8_t* p, const bool safety) -> bool {
+        if (!authClassicDefault(picc, static_cast<uint8_t>(block))) {
+            pushLogf("> TX blk%u auth fail (default key)", block);
+            return false;
+        }
+        pushLogf("> TX write16 b%u %s", block, bytesToHex(p, 16).c_str());
+        if (!g_nfc_a.write16(static_cast<uint8_t>(block), p, 16, safety)) {
+            pushLogf("> TX blk%u fail", block);
+            g_nfc_a.reactivate(picc);
+            return false;
+        }
+        return true;
+    };
+
+    pushLogf("> TX classic data (blk0 last)");
+    for (uint16_t block = 1; block < end; ++block) {
+        if (!wantBlock(block)) {
+            ++skip_n;
+            continue;
+        }
+        const uint8_t* p = mem.data() + static_cast<size_t>(block) * 16u;
+        if (writeOne(block, p, true)) {
+            ++ok_n;
+        } else {
+            ++fail_n;
+        }
     }
-    pushLog("> TX write ok");
-    return true;
+
+    if (wantBlock(0) && end > 0) {
+        uint8_t out[16]{};
+        bool have_target = false;
+        if (authClassicDefault(picc, 0) && g_nfc_a.read16(out, 0)) {
+            have_target = true;
+            pushLogf("> RX target blk0 %s", bytesToHex(out, 16).c_str());
+        } else {
+            pushLog("> target blk0 read fail; using image");
+            g_nfc_a.reactivate(picc);
+            memcpy(out, mem.data(), 16);
+        }
+
+        if (have_target) {
+            // 保留目标卡 SAK/ATQA/厂商；只打上源 UID+BCC
+            patchClassicUidOntoBlk0(out, mem.data());
+        } else {
+            // 校正布局：UID+BCC+SAK+ATQA+mfg（勿写错字节序）
+            uint8_t uid4[4];
+            memcpy(uid4, mem.data(), 4);
+            writeClassicUidBlock(out, uid4, 4, "");
+            // 若镜像里已有非零厂商区，优先保留
+            bool src_mfg = false;
+            for (int i = 8; i < 16; ++i) {
+                if (mem[static_cast<size_t>(i)] != 0) {
+                    src_mfg = true;
+                    break;
+                }
+            }
+            if (src_mfg) {
+                memcpy(out + 8, mem.data() + 8, 8);
+            }
+        }
+
+        if (!classicBlk0BccOk(out)) {
+            pushLog("> blk0 BCC bad; refuse write");
+            g_last_msg = "blk0 BCC bad, aborted";
+            ++fail_n;
+        } else if (writeOne(0, out, false)) {
+            ++ok_n;
+            pushLog("> TX blk0 ok");
+        } else {
+            ++fail_n;
+        }
+    } else {
+        ++skip_n;
+    }
+
+    pushLogf("> TX done ok=%u fail=%u skip=%u", ok_n, fail_n, skip_n);
+    return ok_n > 0;
 }
 
 static void refreshCardDetails(const PICC& picc, const String& data_text) {
@@ -1087,8 +1275,9 @@ static void finishWriteSession(PICC& picc, const bool ok, const char* ok_msg) {
     g_result_page = 0;
 }
 
-static bool armWriteSession(std::vector<uint8_t>&& mem, const String& uid, const String& type,
-                            const String& line, const char* ok_msg) {
+static bool armWriteSession(std::vector<uint8_t>&& mem, std::vector<uint8_t>&& valid,
+                            const WriteKind kind, const bool write_uid, const String& uid,
+                            const String& type, const String& line, const char* ok_msg) {
     if (!g_ready) {
         g_last_msg = "unit not ready";
         return false;
@@ -1099,7 +1288,12 @@ static bool armWriteSession(std::vector<uint8_t>&& mem, const String& uid, const
     }
     stopReadScan();
     g_write_memory = std::move(mem);
-    g_write_show_uid = uid.length() > 0 ? uid : String("--");
+    g_write_valid = std::move(valid);
+    g_write_kind = kind;
+    g_write_uid_pages = write_uid;
+    g_write_src_uid = uid.length() > 0 ? uid : String("--");
+    g_write_dst_uid = "--";
+    g_write_show_uid = g_write_src_uid;
     g_write_show_type = type.length() > 0 ? type : String("--");
     g_write_show_line = line.length() > 0 ? line : String("--");
     g_write_ok_msg = ok_msg != nullptr ? ok_msg : "write ok";
@@ -1113,12 +1307,18 @@ static bool armWriteSession(std::vector<uint8_t>&& mem, const String& uid, const
 static void leaveWriteView() {
     g_write_state = WriteSessionState::Idle;
     g_write_memory.clear();
+    g_write_valid.clear();
+    g_write_uid_pages = false;
+    g_write_kind = WriteKind::Type2;
+    g_write_src_uid = "--";
+    g_write_dst_uid = "--";
+    g_write_show_uid = "--";
     g_operation = NfcOperation::NONE;
     g_wizard = NfcWizardMode::None;
     g_nfc_a.deactivate();
     g_view = g_emu_return_view;
-    if (g_view != NfcView::MAIN && g_view != NfcView::HISTORY && g_view != NfcView::DETAIL) {
-        g_view = NfcView::MAIN;
+    if (!isNfcHomeView(g_view)) {
+        g_view = NfcView::HUB;
     }
     if (g_last_msg == "hold tag to write" || g_last_msg == "writing...") {
         g_last_msg = "ready (Unit NFC)";
@@ -1144,8 +1344,9 @@ static void pollWriteSession() {
         return;
     }
 
-    // 贴卡后先刷新左侧 UID/类型，再写入
-    g_write_show_uid = picc.uidAsString().c_str();
+    // 贴卡后记下目标卡号，再写入；结果页用 SRC→DST 呈现
+    g_write_dst_uid = picc.uidAsString().c_str();
+    g_write_show_uid = g_write_dst_uid;
     g_write_show_type = picc.typeAsString().c_str();
     g_write_show_line = nfcTechLabel(picc.type);
     g_write_state = WriteSessionState::Busy;
@@ -1156,11 +1357,24 @@ static void pollWriteSession() {
     clearLog();
     pushLog("> write start");
     bool ok = false;
-    if (!picc.supportsNFC()) {
+    if (g_write_kind == WriteKind::Classic) {
+        if (!picc.isMifareClassic()) {
+            pushLog("> need Classic/CUID tag");
+            g_last_msg = "need Classic/CUID tag";
+        } else {
+            ok = writeClassicImage(picc, g_write_memory, g_write_valid);
+            if (!ok && g_last_msg == "writing...") {
+                g_last_msg = "write failed";
+            }
+        }
+    } else if (!picc.supportsNFC()) {
         pushLog("> need Type2 tag");
         g_last_msg = "need Type2 tag";
     } else {
-        ok = writeType2Image(picc, g_write_memory);
+        ok = writeType2Image(picc, g_write_memory, g_write_valid, g_write_uid_pages);
+        if (!ok && g_last_msg == "writing...") {
+            g_last_msg = "write failed";
+        }
     }
     finishWriteSession(picc, ok, g_write_ok_msg.c_str());
     drawNfcApp();
@@ -1344,8 +1558,45 @@ static constexpr EmuTypeOption kEmuTypes[] = {
 static constexpr int NFC_EMU_TYPE_COUNT =
     static_cast<int>(sizeof(kEmuTypes) / sizeof(kEmuTypes[0]));
 
+// 有可读 Type2 dump → 完整克隆；否则仍可只模拟 UID（Auth Error / Classic 等）。
+static bool recordHasType2EmuDump(const NfcRecord& rec) {
+    if (!canEmulateType(recordType(rec))) {
+        return false;
+    }
+    if (!rec.bytes.empty()) {
+        return true;
+    }
+    for (const NfcDumpRow& row : rec.rows) {
+        if (row.readable && row.hex.length() >= 8) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool recordCanEmulate(const NfcRecord& rec) {
-    return canEmulateType(recordType(rec)) && (!rec.rows.empty() || !rec.bytes.empty());
+    uint8_t uid[10]{};
+    uint8_t uid_len = 0;
+    return parseUidHex(rec.uid, uid, uid_len);
+}
+
+static bool recordLooksClassic(const NfcRecord& rec) {
+    const Type t = recordType(rec);
+    if (is_mifare_classic(t)) {
+        return true;
+    }
+    for (const NfcDumpRow& row : rec.rows) {
+        if (row.hex.length() >= 32) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool recordCanWrite(const NfcRecord& rec) {
+    uint8_t uid[10]{};
+    uint8_t uid_len = 0;
+    return parseUidHex(rec.uid, uid, uid_len);
 }
 
 static int emulatableRecordCount() {
@@ -1371,6 +1622,39 @@ static const NfcRecord* emulatableRecordAt(const int wanted) {
         }
     }
     return nullptr;
+}
+
+static int writableRecordCount() {
+    int count = 0;
+    for (int i = 0; i < g_history_count; ++i) {
+        const NfcRecord& rec = g_history[(g_history_start + i) % NFC_HISTORY_MAX];
+        if (recordCanWrite(rec)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+static const NfcRecord* writableRecordAt(const int wanted) {
+    int found = 0;
+    for (int i = 0; i < g_history_count; ++i) {
+        const NfcRecord& rec = g_history[(g_history_start + i) % NFC_HISTORY_MAX];
+        if (!recordCanWrite(rec)) {
+            continue;
+        }
+        if (found++ == wanted) {
+            return &rec;
+        }
+    }
+    return nullptr;
+}
+
+static int wizardRecordCount() {
+    return wizardIsWrite() ? writableRecordCount() : emulatableRecordCount();
+}
+
+static const NfcRecord* wizardRecordAt(const int wanted) {
+    return wizardIsWrite() ? writableRecordAt(wanted) : emulatableRecordAt(wanted);
 }
 
 // EmulationLayerA::begin only accepts exact Ultralight or NTAG2xx.
@@ -1426,8 +1710,74 @@ static void writeUidIntoMemory(uint8_t* mem, const size_t mem_len, const uint8_t
     }
 }
 
+static void markType2UidPages(std::vector<uint8_t>& valid, const uint8_t uid_len) {
+    if (valid.empty()) {
+        return;
+    }
+    valid[0] = 1;
+    if (valid.size() > 1) {
+        valid[1] = 1;
+    }
+    if (uid_len >= 7 && valid.size() > 2) {
+        valid[2] = 1;
+    }
+}
+
+static bool parseMetaAtqaSak(const String& meta1, uint16_t& atqa, uint8_t& sak) {
+    atqa = 0x0004;
+    sak = 0x08;
+    unsigned a = 0;
+    unsigned s = 0;
+    if (sscanf(meta1.c_str(), "ATQA : %x SAK : %x", &a, &s) >= 2) {
+        atqa = static_cast<uint16_t>(a);
+        sak = static_cast<uint8_t>(s);
+        return true;
+    }
+    return false;
+}
+
+// Classic blk0（NXP / Proxmark）：UID(4) + BCC(1) + SAK(1) + ATQA_le(2) + mfg(8)
+// 注意：绝不是 ATQA 再 SAK；写错会导致防冲突失败、卡“假死”。
+static void writeClassicUidBlock(uint8_t blk0[16], const uint8_t* uid, const uint8_t uid_len,
+                                 const String& meta1) {
+    uint8_t u4[4]{};
+    if (uid_len >= 4) {
+        memcpy(u4, uid, 4);
+    }
+    memcpy(blk0, u4, 4);
+    blk0[4] = uidBcc(u4, 4);
+    uint16_t atqa = 0x0004;
+    uint8_t sak = 0x08;
+    parseMetaAtqaSak(meta1, atqa, sak);
+    blk0[5] = sak;
+    blk0[6] = static_cast<uint8_t>(atqa & 0xFF);
+    blk0[7] = static_cast<uint8_t>((atqa >> 8) & 0xFF);
+    // 厂商区若仍全 0，填常见可工作默认值（全 0 在部分 CUID 上也不稳）
+    bool mfg_zero = true;
+    for (int i = 8; i < 16; ++i) {
+        if (blk0[i] != 0) {
+            mfg_zero = false;
+            break;
+        }
+    }
+    if (mfg_zero) {
+        static const uint8_t kDefaultMfg[8] = {0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69};
+        memcpy(blk0 + 8, kDefaultMfg, 8);
+    }
+}
+
+static bool classicBlk0BccOk(const uint8_t blk0[16]) {
+    return blk0[4] == uidBcc(blk0, 4);
+}
+
+// 把源 UID 补丁到目标 blk0 上：只改 UID+BCC，保留目标 SAK/ATQA/厂商区。
+static void patchClassicUidOntoBlk0(uint8_t target_blk0[16], const uint8_t src_blk0[16]) {
+    memcpy(target_blk0, src_blk0, 4);
+    target_blk0[4] = uidBcc(target_blk0, 4);
+}
+
 static bool buildEmuImageFromRecord(const NfcRecord& rec, const Type emu_type,
-                                    std::vector<uint8_t>& mem) {
+                                    std::vector<uint8_t>& mem, std::vector<uint8_t>* valid) {
     const uint16_t pages = get_number_of_blocks(emu_type);
     if (pages == 0) {
         return false;
@@ -1437,6 +1787,9 @@ static bool buildEmuImageFromRecord(const NfcRecord& rec, const Type emu_type,
         return false;
     }
     mem.assign(need, 0);
+    if (valid != nullptr) {
+        valid->assign(pages, 0);
+    }
 
     bool from_rows = false;
     for (const NfcDumpRow& row : rec.rows) {
@@ -1448,6 +1801,9 @@ static bool buildEmuImageFromRecord(const NfcRecord& rec, const Type emu_type,
             continue;
         }
         memcpy(mem.data() + static_cast<size_t>(row.block) * 4u, page, sizeof(page));
+        if (valid != nullptr) {
+            (*valid)[row.block] = 1;
+        }
         from_rows = true;
     }
 
@@ -1456,12 +1812,29 @@ static bool buildEmuImageFromRecord(const NfcRecord& rec, const Type emu_type,
         const uint16_t first = get_first_user_block(src_type != Type::Unknown ? src_type : emu_type);
         if (rec.bytes.size() == need) {
             memcpy(mem.data(), rec.bytes.data(), need);
+            if (valid != nullptr) {
+                valid->assign(pages, 1);
+            }
         } else if (first * 4u + rec.bytes.size() <= need) {
             memcpy(mem.data() + static_cast<size_t>(first) * 4u, rec.bytes.data(),
                    rec.bytes.size());
+            if (valid != nullptr) {
+                const uint16_t start = first;
+                const uint16_t n =
+                    static_cast<uint16_t>((rec.bytes.size() + 3u) / 4u);
+                for (uint16_t i = 0; i < n && start + i < pages; ++i) {
+                    (*valid)[start + i] = 1;
+                }
+            }
         } else {
             const size_t n = rec.bytes.size() < need ? rec.bytes.size() : need;
             memcpy(mem.data(), rec.bytes.data(), n);
+            if (valid != nullptr) {
+                const uint16_t np = static_cast<uint16_t>((n + 3u) / 4u);
+                for (uint16_t i = 0; i < np && i < pages; ++i) {
+                    (*valid)[i] = 1;
+                }
+            }
         }
     }
 
@@ -1469,7 +1842,67 @@ static bool buildEmuImageFromRecord(const NfcRecord& rec, const Type emu_type,
     uint8_t uid_len = 0;
     if (parseUidHex(rec.uid, uid, uid_len)) {
         writeUidIntoMemory(mem.data(), mem.size(), uid, uid_len);
+        if (valid != nullptr) {
+            markType2UidPages(*valid, uid_len);
+        }
     }
+    return true;
+}
+
+static bool buildEmuImageFromRecord(const NfcRecord& rec, const Type emu_type,
+                                    std::vector<uint8_t>& mem) {
+    return buildEmuImageFromRecord(rec, emu_type, mem, nullptr);
+}
+
+static bool buildClassicImageFromRecord(const NfcRecord& rec, std::vector<uint8_t>& mem,
+                                        std::vector<uint8_t>& valid) {
+    Type src = recordType(rec);
+    if (!is_mifare_classic(src)) {
+        src = Type::MIFARE_Classic_1K;
+    }
+    uint16_t blocks = get_number_of_blocks(src);
+    if (blocks == 0) {
+        blocks = rec.block_count > 0 ? rec.block_count : 64;
+    }
+    if (rec.block_count > blocks) {
+        blocks = rec.block_count;
+    }
+    mem.assign(static_cast<size_t>(blocks) * 16u, 0);
+    valid.assign(blocks, 0);
+
+    bool have_blk0 = false;
+    for (const NfcDumpRow& row : rec.rows) {
+        if (!row.readable || row.block >= blocks || isClassicTrailer(row.block)) {
+            continue;
+        }
+        uint8_t buf[16]{};
+        if (!hexToBytes(row.hex, buf, sizeof(buf))) {
+            continue;
+        }
+        memcpy(mem.data() + static_cast<size_t>(row.block) * 16u, buf, sizeof(buf));
+        valid[row.block] = 1;
+        if (row.block == 0) {
+            have_blk0 = true;
+        }
+    }
+
+    uint8_t uid[10]{};
+    uint8_t uid_len = 0;
+    if (!parseUidHex(rec.uid, uid, uid_len)) {
+        return false;
+    }
+    uint8_t* blk0 = mem.data();
+    if (have_blk0 && classicBlk0BccOk(blk0)) {
+        // dump 里已有合法 blk0：只强制 UID+BCC 与记录一致，保留 SAK/ATQA/厂商
+        memcpy(blk0, uid, 4);
+        blk0[4] = uidBcc(blk0, 4);
+    } else {
+        writeClassicUidBlock(blk0, uid, uid_len, rec.meta1);
+    }
+    if (!classicBlk0BccOk(blk0)) {
+        return false;
+    }
+    valid[0] = 1;
     return true;
 }
 
@@ -1548,11 +1981,17 @@ static void abortEmulationStart(const char* fallback_msg) {
     g_emulation_on = false;
 }
 
+static bool buildUidOnlyEmuImage(const uint8_t* uid, const uint8_t uid_len) {
+    // 空白 Ultralight：只保证防冲突 UID；无用户区内容可回放。
+    return buildEmulatedNdef("", Type::MIFARE_Ultralight, uid, uid_len);
+}
+
 static bool startNfcEmulationDefault() {
     stopReadScan();
     g_nfc_a.deactivate();
     g_ready = initializeNfcUnit(true);
     g_emu_from_record = false;
+    g_emu_uid_only = false;
     g_emu_label = g_write_payload;
     if (!g_ready) {
         g_last_msg = "emulation start failed";
@@ -1579,6 +2018,7 @@ static bool startNfcEmulationCustom() {
     g_nfc_a.deactivate();
     g_ready = initializeNfcUnit(true);
     g_emu_from_record = false;
+    g_emu_uid_only = false;
     g_emu_label = g_emu_payload;
     if (!g_ready || !buildEmulatedNdef(g_emu_payload, type, uid, uid_len) ||
         !beginEmulationSession()) {
@@ -1608,49 +2048,49 @@ static bool startWriteCustom() {
     if (line.length() > 18) {
         line = line.substring(0, 18);
     }
-    return armWriteSession(std::move(mem), g_emu_uid, kEmuTypes[type_i].name, line,
-                           "custom NDEF written");
+    std::vector<uint8_t> valid; // empty = write all user pages from CC
+    return armWriteSession(std::move(mem), std::move(valid), WriteKind::Type2, false, g_emu_uid,
+                           kEmuTypes[type_i].name, line, "custom NDEF written");
 }
 
 static bool startWriteFromRecord(const NfcRecord& rec) {
-    const Type src = recordType(rec);
-    if (!canEmulateType(src)) {
-        g_last_msg = "type not writable";
-        return false;
-    }
-    const Type emu = emulationCompatibleType(src);
-    if (emu == Type::Unknown) {
-        g_last_msg = "type not writable";
-        return false;
-    }
-    std::vector<uint8_t> mem;
-    if (!buildEmuImageFromRecord(rec, emu, mem) || mem.size() < 16) {
-        g_last_msg = "no dump to write";
+    uint8_t uid[10]{};
+    uint8_t uid_len = 0;
+    if (!parseUidHex(rec.uid, uid, uid_len)) {
+        g_last_msg = "bad stored uid";
         return false;
     }
     const String label = rec.name.length() > 0 ? rec.name : String("dump clone");
-    return armWriteSession(std::move(mem), rec.uid, rec.type, label, "card dump written");
+
+    if (recordLooksClassic(rec) || (!canEmulateType(recordType(rec)) && uid_len == 4)) {
+        std::vector<uint8_t> mem;
+        std::vector<uint8_t> valid;
+        if (!buildClassicImageFromRecord(rec, mem, valid) || mem.size() < 16) {
+            g_last_msg = "no dump to write";
+            return false;
+        }
+        return armWriteSession(std::move(mem), std::move(valid), WriteKind::Classic, true,
+                               rec.uid, rec.type, label, "CUID/classic written");
+    }
+
+    const Type src = recordType(rec);
+    Type emu = emulationCompatibleType(src);
+    if (emu == Type::Unknown) {
+        emu = Type::MIFARE_Ultralight;
+    }
+    std::vector<uint8_t> mem;
+    std::vector<uint8_t> valid;
+    if (!buildEmuImageFromRecord(rec, emu, mem, &valid) || mem.size() < 16) {
+        g_last_msg = "no dump to write";
+        return false;
+    }
+    return armWriteSession(std::move(mem), std::move(valid), WriteKind::Type2, true, rec.uid,
+                           rec.type, label, "card dump written");
 }
 
 static bool startNfcEmulationFromRecord(const NfcRecord& rec) {
     stopReadScan();
     g_nfc_a.deactivate();
-
-    const Type src = recordType(rec);
-    if (!canEmulateType(src)) {
-        g_last_msg = "type not emulatable";
-        pushLog("> emu unsupported type");
-        return false;
-    }
-    const Type emu = emulationCompatibleType(src);
-    if (emu == Type::Unknown) {
-        g_last_msg = "type not emulatable";
-        return false;
-    }
-    if (rec.rows.empty() && rec.bytes.empty()) {
-        g_last_msg = "no dump to emulate";
-        return false;
-    }
 
     uint8_t uid[10]{};
     uint8_t uid_len = 0;
@@ -1658,10 +2098,32 @@ static bool startNfcEmulationFromRecord(const NfcRecord& rec) {
         g_last_msg = "bad stored uid";
         return false;
     }
-    if (!buildEmuImageFromRecord(rec, emu, g_emu_memory) ||
-        !g_emu_picc.emulate(emu, uid, uid_len)) {
-        g_last_msg = "emulation build failed";
-        return false;
+
+    const bool full_dump = recordHasType2EmuDump(rec);
+    g_emu_uid_only = !full_dump;
+
+    if (full_dump) {
+        const Type src = recordType(rec);
+        const Type emu = emulationCompatibleType(src);
+        if (emu == Type::Unknown) {
+            g_last_msg = "type not emulatable";
+            g_emu_uid_only = false;
+            return false;
+        }
+        if (!buildEmuImageFromRecord(rec, emu, g_emu_memory) ||
+            !g_emu_picc.emulate(emu, uid, uid_len)) {
+            g_last_msg = "emulation build failed";
+            g_emu_uid_only = false;
+            return false;
+        }
+    } else {
+        // Classic / Auth Error / 无 dump：库只能 Type2 监听，退化为 UID 模拟。
+        if (!buildUidOnlyEmuImage(uid, uid_len)) {
+            g_last_msg = "UID emu build failed";
+            g_emu_uid_only = false;
+            return false;
+        }
+        pushLog("> emu UID only (no decrypt/dump)");
     }
 
     g_ready = initializeNfcUnit(true);
@@ -1671,8 +2133,8 @@ static bool startNfcEmulationFromRecord(const NfcRecord& rec) {
         abortEmulationStart("emulation start failed");
         return false;
     }
-    g_last_msg = "card emulate ready";
-    pushLogf("> emu %s", rec.uid.c_str());
+    g_last_msg = g_emu_uid_only ? "UID only (no dump)" : "card emulate ready";
+    pushLogf("> emu %s%s", rec.uid.c_str(), g_emu_uid_only ? " uid-only" : "");
     return true;
 }
 
@@ -1682,6 +2144,7 @@ static void stopNfcEmulation() {
     }
     g_emulation_on = false;
     g_emu_from_record = false;
+    g_emu_uid_only = false;
     g_emu_state = EmulationLayerA::State::None;
 }
 
@@ -1696,8 +2159,8 @@ static void leaveEmulationView() {
     restoreNfcReader();
     g_wizard = NfcWizardMode::None;
     g_view = g_emu_return_view;
-    if (g_view != NfcView::MAIN && g_view != NfcView::HISTORY && g_view != NfcView::DETAIL) {
-        g_view = NfcView::MAIN;
+    if (!isNfcHomeView(g_view)) {
+        g_view = NfcView::HUB;
     }
 }
 
@@ -1709,16 +2172,18 @@ static const char* wizardBar(const char* emu, const char* write_title) {
     return wizardIsWrite() ? write_title : emu;
 }
 
+static bool isNfcHomeView(const NfcView v) {
+    return v == NfcView::HUB || v == NfcView::MAIN || v == NfcView::HISTORY ||
+           v == NfcView::DETAIL;
+}
+
 static void openWizard(const NfcWizardMode mode) {
     if (g_read_scanning) {
         stopReadScan();
         g_last_msg = "scan cancelled";
     }
     g_wizard = mode;
-    g_emu_return_view = (g_view == NfcView::MAIN || g_view == NfcView::HISTORY ||
-                         g_view == NfcView::DETAIL)
-                            ? g_view
-                            : NfcView::MAIN;
+    g_emu_return_view = isNfcHomeView(g_view) ? g_view : NfcView::HUB;
     g_emu_source_sel = 0;
     g_view = NfcView::EMU_SOURCE;
 }
@@ -1946,7 +2411,11 @@ static const char* readerStatusLabel(uint16_t& color) {
         color = APP_COLOR_ERROR;
         return "WRITE";
     }
-    // Auth Error / 读卡 fail 文案在 UID 下方，左侧状态保持 READY
+    // 已有读卡结果：Done；空闲待机：READY
+    if (hasReadContent()) {
+        color = APP_COLOR_OK;
+        return "Done";
+    }
     color = APP_COLOR_OK;
     return "READY";
 }
@@ -1977,6 +2446,293 @@ static bool readerReadFailHint(uint16_t& color) {
     return false;
 }
 
+static bool hasReadContent() {
+    return g_last_uid != "--" && g_last_uid.length() > 0;
+}
+
+// 亮底用黑字、暗底用白字（绿/黄/橙等浅色底上白字看不清）
+static uint16_t contrastTextOnBg(const uint16_t bg) {
+    const int r = (bg >> 11) & 0x1F;
+    const int g = (bg >> 5) & 0x3F;
+    const int b = bg & 0x1F;
+    const int r8 = (r * 527 + 23) >> 6;
+    const int g8 = (g * 259 + 33) >> 6;
+    const int b8 = (b * 527 + 23) >> 6;
+    const int y = (r8 * 299 + g8 * 587 + b8 * 114) / 1000;
+    return y >= 140 ? BLACK : WHITE;
+}
+
+static int colorBadgeWidth(const char* label) {
+    if (label == nullptr || label[0] == '\0') {
+        return 0;
+    }
+    auto& d = M5Cardputer.Display;
+    d.setFont(&fonts::Font0);
+    d.setTextSize(1);
+    constexpr int pad_x = 3;
+    const int tw = d.textWidth(label);
+    const int min_tw = d.textWidth("0000"); // min-width ≈ 4 字符
+    return max(tw, min_tw) + pad_x * 2;
+}
+
+// 色底状态徽章（字色随底对比；min-width 4 字符、文字居中）；返回宽度
+static int drawColorBadge(const int x, const int y, const char* label, const uint16_t bg) {
+    if (label == nullptr || label[0] == '\0') {
+        return 0;
+    }
+    auto& d = M5Cardputer.Display;
+    d.setFont(&fonts::Font0);
+    d.setTextSize(1);
+    constexpr int pad_x = 3;
+    constexpr int pad_y = 2;
+    const int tw = d.textWidth(label);
+    const int bw = colorBadgeWidth(label);
+    const int bh = 8 + pad_y * 2;
+    d.fillRoundRect(x, y, bw, bh, 2, bg);
+    const uint16_t fg = contrastTextOnBg(bg);
+    d.setTextColor(fg, bg);
+    d.setCursor(x + (bw - tw) / 2, y + pad_y);
+    d.print(label);
+    return bw;
+}
+
+static void drawNfcIconAt(const int icon_x, const int icon_y) {
+    auto& d = M5Cardputer.Display;
+    if (!drawLittleFsPng(readerStatusIconPath(), icon_x, icon_y)) {
+        const int cx = icon_x + NFC_ICON_W / 2;
+        const int cy = icon_y + NFC_ICON_H / 2;
+        d.drawArc(cx, cy, 6, 5, 210, 330, APP_COLOR_HINT);
+        d.drawArc(cx, cy, 10, 9, 210, 330, APP_COLOR_HINT);
+        d.drawArc(cx, cy, 14, 13, 210, 330, APP_COLOR_HINT);
+    }
+}
+
+// Hub：模块是否已连接
+static void moduleLinkBadge(const char*& label, uint16_t& bg) {
+    if (g_ready) {
+        label = "OK";
+        bg = APP_COLOR_OK;
+    } else {
+        label = "No Module";
+        bg = APP_COLOR_ERROR;
+    }
+}
+
+// Read 空态 / 扫描：状态徽章
+static void readerIdleBadge(const char*& label, uint16_t& bg) {
+    if (!g_ready) {
+        label = "No Module";
+        bg = APP_COLOR_ERROR;
+        return;
+    }
+    if (g_operation == NfcOperation::READ || g_read_scanning) {
+        label = "SCAN";
+        bg = APP_COLOR_WARN;
+        return;
+    }
+    label = "OK";
+    bg = APP_COLOR_OK;
+}
+
+static void drawNfcIconStatusCentered(const int area_x, const int area_w, const int area_y,
+                                      const int area_h, const char* badge, const uint16_t badge_bg) {
+    auto& d = M5Cardputer.Display;
+    d.setFont(&fonts::Font0);
+    d.setTextSize(1);
+    constexpr int gap = 6;
+    constexpr int badge_h = 12;
+    const int stack_h = NFC_ICON_H + gap + badge_h;
+    const int icon_x = area_x + (area_w - NFC_ICON_W) / 2;
+    const int icon_y = area_y + (area_h - stack_h) / 2;
+    drawNfcIconAt(icon_x, icon_y);
+
+    const int bw = colorBadgeWidth(badge);
+    const int bx = area_x + (area_w - bw) / 2;
+    const int by = icon_y + NFC_ICON_H + gap;
+    drawColorBadge(bx, by, badge, badge_bg);
+}
+
+static void drawNfcReadIdle() {
+    auto& d = M5Cardputer.Display;
+    const char* label = "OK";
+    uint16_t bg = APP_COLOR_OK;
+    readerIdleBadge(label, bg);
+    drawNfcIconStatusCentered(0, d.width(), 0, d.height(), label, bg);
+}
+
+static void drawHubTile(const int x, const int y, const int w, const int h, const char key,
+                        const char* title, const bool pressed) {
+    auto& d = M5Cardputer.Display;
+    // 深灰底 + MUTED 边框，避免 LIGHTGREY 描边过亮
+    constexpr uint16_t kTileBg = 0x2104;
+    const uint16_t border = pressed ? APP_COLOR_MENU_KEY : APP_COLOR_MUTED;
+    const uint16_t fill = pressed ? APP_COLOR_MENU_KEY : kTileBg;
+    d.fillRoundRect(x, y, w, h, 3, fill);
+    d.drawRoundRect(x, y, w, h, 3, border);
+
+    const char key_str[2] = {static_cast<char>(toupper(static_cast<unsigned char>(key))), '\0'};
+    d.setFont(&fonts::Font0);
+    d.setTextSize(1);
+    constexpr int key_pad_x = 2;
+    constexpr int key_pad_y = 1;
+    const int key_bw = d.textWidth(key_str) + key_pad_x * 2;
+    const int key_bh = 8 + key_pad_y * 2;
+    const int key_bg = pressed ? BLACK : APP_COLOR_MENU_KEY;
+    const int key_fg = pressed ? APP_COLOR_MENU_KEY : APP_COLOR_KEY_TEXT;
+    const int key_x = x + 5;
+    const int key_y = y + (h - key_bh) / 2;
+    d.fillRoundRect(key_x, key_y, key_bw, key_bh, 2, key_bg);
+    d.setTextColor(key_fg, key_bg);
+    d.setCursor(key_x + key_pad_x, key_y + key_pad_y);
+    d.print(key_str);
+
+    d.setTextColor(pressed ? BLACK : APP_COLOR_VALUE, fill);
+    d.setCursor(key_x + key_bw + 5, y + (h - 8) / 2);
+    d.print(title);
+}
+
+static void drawHubView() {
+    auto& d = M5Cardputer.Display;
+    const int sw = d.width();
+    const int sh = d.height();
+    constexpr int edge = NFC_OVERVIEW_EDGE; // 右边距 ≥10px
+    const int left_w = sw / 3;
+    const int right_x = left_w + NFC_HUB_PANEL_GAP;
+    const int right_w = sw - right_x - edge;
+
+    const char* link = "OK";
+    uint16_t link_bg = APP_COLOR_OK;
+    moduleLinkBadge(link, link_bg);
+    drawNfcIconStatusCentered(0, left_w, 0, sh, link, link_bg);
+
+    constexpr int cols = 2;
+    constexpr int rows = 2;
+    constexpr int tile_gap = 6;
+    const int tile_w = (right_w - tile_gap) / cols;
+    const int tile_h = 28;
+    const int grid_w = cols * tile_w + (cols - 1) * tile_gap;
+    const int grid_h = rows * tile_h + (rows - 1) * tile_gap;
+    const int grid_x = right_x + (right_w - grid_w) / 2;
+    const int grid_y = (sh - grid_h) / 2;
+
+    struct HubItem {
+        char key;
+        const char* title;
+    };
+    static constexpr HubItem kItems[4] = {
+        {'r', "READ"},
+        {'w', "WRITE"},
+        {'l', "LIST"},
+        {'e', "EMU"},
+    };
+    for (int i = 0; i < 4; ++i) {
+        const int col = i % cols;
+        const int row = i / cols;
+        const int x = grid_x + col * (tile_w + tile_gap);
+        const int y = grid_y + row * (tile_h + tile_gap);
+        drawHubTile(x, y, tile_w, tile_h, kItems[i].key, kItems[i].title,
+                    g_hub_press_key == kItems[i].key);
+    }
+}
+
+static void enterReadView() {
+    g_hub_press_key = 0;
+    g_view = NfcView::MAIN;
+    g_result_page = 0;
+    // 每次进 Read 都清空上次结果，回到准备扫描
+    if (g_ready) {
+        startReadScan();
+    } else {
+        stopReadScan();
+        clearCurrentReadDisplay();
+        g_last_msg = "No Module";
+        drawNfcApp();
+    }
+}
+
+static void activateHubKey(const char key) {
+    g_hub_press_key = 0;
+    switch (key) {
+        case 'r':
+            enterReadView();
+            break;
+        case 'w':
+            openWizard(NfcWizardMode::Write);
+            drawNfcApp();
+            break;
+        case 'l':
+            g_view = NfcView::HISTORY;
+            drawNfcApp();
+            break;
+        case 'e':
+            openWizard(NfcWizardMode::Emu);
+            drawNfcApp();
+            break;
+        default:
+            break;
+    }
+}
+
+static void pollHubPress() {
+    if (g_view != NfcView::HUB || g_hub_press_key == 0 || g_help_visible) {
+        return;
+    }
+    if (millis() - g_hub_press_ms < NFC_HUB_PRESS_MS) {
+        return;
+    }
+    const char key = g_hub_press_key;
+    activateHubKey(key);
+}
+
+// 每秒探测 0x50：热插拔刷新 g_ready（忙碌会话中跳过，避免打断读写/仿真）
+static void pollModuleLink() {
+    if (g_emulation_on || g_read_scanning || g_view == NfcView::WRITING ||
+        g_wizard != NfcWizardMode::None) {
+        return;
+    }
+    const uint32_t now = millis();
+    if (now - g_module_poll_ms < NFC_MODULE_POLL_MS) {
+        return;
+    }
+    g_module_poll_ms = now;
+
+    if (!M5Cardputer.Ex_I2C.isEnabled()) {
+        M5Cardputer.Ex_I2C.begin();
+    }
+    const bool present = M5Cardputer.Ex_I2C.scanID(NFC_I2C_ADDR);
+    bool ready = g_ready;
+    if (present) {
+        if (!ready) {
+            ready = initializeNfcUnit(false);
+            if (ready) {
+                g_last_msg = "ready (Unit NFC)";
+                pushLog("> unit ready");
+            }
+        }
+    } else if (ready) {
+        resetNfcUnitObjects();
+        ready = false;
+        g_last_msg = "No Module";
+        pushLog("> unit lost");
+    } else {
+        ready = false;
+    }
+
+    if (ready == g_ready) {
+        return;
+    }
+    g_ready = ready;
+    if (!g_help_visible) {
+        drawNfcApp();
+    }
+}
+
+static void beginHubPress(const char key) {
+    g_hub_press_key = key;
+    g_hub_press_ms = millis();
+    drawNfcApp();
+}
+
 // 左侧栏：图标居中；下方状态；再空一截显示 ATQA/SAK/UID（key 右对齐）
 static void drawNfcStatusColumn() {
     auto& d = M5Cardputer.Display;
@@ -1985,13 +2741,7 @@ static void drawNfcStatusColumn() {
     constexpr int meta_row_h = 10;
     const int icon_x = edge + (col_w - NFC_ICON_W) / 2;
     const int icon_y = edge;
-    if (!drawLittleFsPng(readerStatusIconPath(), icon_x, icon_y)) {
-        const int cx = icon_x + NFC_ICON_W / 2;
-        const int cy = icon_y + NFC_ICON_H / 2;
-        d.drawArc(cx, cy, 6, 5, 210, 330, APP_COLOR_HINT);
-        d.drawArc(cx, cy, 10, 9, 210, 330, APP_COLOR_HINT);
-        d.drawArc(cx, cy, 14, 13, 210, 330, APP_COLOR_HINT);
-    }
+    drawNfcIconAt(icon_x, icon_y);
 
     int y = icon_y + NFC_ICON_H + 2;
     uint16_t status_color = APP_COLOR_OK;
@@ -2339,6 +3089,10 @@ static void drawReaderOverview() {
 static void drawMainView() {
     g_result_page = constrain(g_result_page, 0, resultPageCount() - 1);
     if (g_result_page == 0) {
+        if (!hasReadContent()) {
+            drawNfcReadIdle();
+            return;
+        }
         drawReaderOverview();
         return;
     }
@@ -2608,13 +3362,15 @@ static void drawEmuMenu(const char* title, const char* const* items, const int c
 }
 
 static void drawEmuSourceView() {
-    static const char* const items[] = {"Saved Type2 card", "Custom NDEF tag"};
+    static const char* const emu_items[] = {"Saved card", "Custom NDEF tag"};
+    static const char* const write_items[] = {"Saved card (CUID/dump)", "Custom NDEF tag"};
+    const char* const* items = wizardIsWrite() ? write_items : emu_items;
     drawEmuMenu(wizardBar("EMU SOURCE", "WRITE SOURCE"), items, 2, g_emu_source_sel);
 }
 
 static void drawEmuRecordView() {
     auto& d = M5Cardputer.Display;
-    const int count = emulatableRecordCount();
+    const int count = wizardRecordCount();
     if (count == 0) {
         d.setTextSize(1);
         d.setTextColor(APP_COLOR_HINT, BLACK);
@@ -2628,7 +3384,7 @@ static void drawEmuRecordView() {
     const int top = APP_HELP_EDGE + 17;
     for (int row = 0; row < visible && first + row < count; ++row) {
         const int idx = first + row;
-        const NfcRecord* rec = emulatableRecordAt(idx);
+        const NfcRecord* rec = wizardRecordAt(idx);
         if (rec == nullptr) {
             continue;
         }
@@ -2642,6 +3398,9 @@ static void drawEmuRecordView() {
                        active ? APP_COLOR_MENU_KEY : BLACK);
         d.setCursor(APP_HELP_EDGE + 3, y + 2);
         String line = rec->name + "  " + rec->type;
+        if (!wizardIsWrite() && !recordHasType2EmuDump(*rec)) {
+            line += " UID";
+        }
         while (line.length() > 0 && d.textWidth(line) > d.width() - 18) {
             line.remove(line.length() - 1);
         }
@@ -2740,10 +3499,11 @@ static void drawEmulationView() {
     String uid_lines[3];
     const int uid_line_count = max(1, splitUidWrapLines(uid_text, uid_lines, 3, 4));
     const bool show_err = !g_emulation_on;
+    const bool show_uid_only = g_emulation_on && g_emu_uid_only;
     const int uid_block_h =
         uid_line_count * uid_h + max(0, uid_line_count - 1) * uid_line_gap;
     const int left_h = title_h + title_gap + uid_block_h + uid_gap + type_h + type_gap +
-                       tech_h + (show_err ? status_gap + 8 : 0);
+                       tech_h + ((show_err || show_uid_only) ? status_gap + 8 : 0);
     const int right_h = NFC_ICON_H + status_gap + status_h;
     const int left_y = max(edge, (d.height() - left_h) / 2);
     const int icon_y = max(edge, (d.height() - right_h) / 2);
@@ -2788,11 +3548,19 @@ static void drawEmulationView() {
     d.print(g_emulation_on ? nfcTechLabel(g_emu_picc.type) : "--");
     y += tech_h + status_gap;
 
-    // 启动失败时仍停在 EMU 页，把原因画出来（此前失败会立刻退回主界面，看起来像按 E 无反应）
-    if (show_err) {
+    const int max_w = max(8, icon_x - edge - 4);
+    if (show_uid_only) {
+        d.setTextColor(APP_COLOR_WARN, BLACK);
+        String tip = "UID only (locked/no dump)";
+        while (tip.length() > 0 && d.textWidth(tip) > max_w) {
+            tip.remove(tip.length() - 1);
+        }
+        d.setCursor(x, y);
+        d.print(tip);
+    } else if (show_err) {
+        // 启动失败时仍停在 EMU 页，把原因画出来
         d.setTextColor(APP_COLOR_ERROR, BLACK);
         String err = g_last_msg.length() > 0 ? g_last_msg : String("emulation off");
-        const int max_w = max(8, icon_x - edge - 4);
         while (err.length() > 0 && d.textWidth(err) > max_w) {
             err.remove(err.length() - 1);
         }
@@ -2846,11 +3614,12 @@ static void drawWriteStatus() {
 }
 
 // WRITE 运行页：布局与 EMU 相同；左侧为待写/已刷信息，右侧图标+状态
+// OK/ERR 且已贴卡：显示 源 UID → 目标卡 UID
 static void drawWriteView() {
     auto& d = M5Cardputer.Display;
     constexpr int edge = NFC_OVERVIEW_EDGE;
     constexpr int title_h = 16;
-    constexpr int title_gap = 15;
+    constexpr int title_gap = 10;
     constexpr int uid_h = 16;
     constexpr int uid_line_gap = 2;
     constexpr int uid_gap = 4;
@@ -2860,13 +3629,27 @@ static void drawWriteView() {
     constexpr int status_gap = 2;
     constexpr int status_h = 8;
 
+    const bool result = g_write_state == WriteSessionState::Ok ||
+                        g_write_state == WriteSessionState::Fail;
+    const bool show_route = result && g_write_src_uid != "--" && g_write_dst_uid != "--";
+
     String uid_lines[3];
-    const int uid_line_count =
-        max(1, splitUidWrapLines(g_write_show_uid, uid_lines, 3, 4));
+    String dst_lines[3];
+    int uid_line_count = 1;
+    int dst_line_count = 0;
+    if (show_route) {
+        // 结果页 size1：源 → 目标，便于确认写到哪张卡
+        uid_line_count = max(1, splitUidWrapLines(g_write_src_uid, uid_lines, 3, 4));
+        dst_line_count = max(1, splitUidWrapLines(g_write_dst_uid, dst_lines, 3, 4));
+    } else {
+        uid_line_count = max(1, splitUidWrapLines(g_write_show_uid, uid_lines, 3, 4));
+    }
     const bool show_msg = g_write_state == WriteSessionState::Fail ||
                           (g_write_state == WriteSessionState::Wait && g_last_msg.length() > 0);
     const int uid_block_h =
-        uid_line_count * uid_h + max(0, uid_line_count - 1) * uid_line_gap;
+        show_route ? (uid_line_count * 8 + max(0, uid_line_count - 1) + 8 + 2 +
+                      dst_line_count * 8 + max(0, dst_line_count - 1))
+                   : (uid_line_count * uid_h + max(0, uid_line_count - 1) * uid_line_gap);
     const int left_h = title_h + title_gap + uid_block_h + uid_gap + type_h + type_gap +
                        tech_h + (show_msg ? status_gap + 8 : 0);
     const int right_h = NFC_ICON_H + status_gap + status_h;
@@ -2896,13 +3679,33 @@ static void drawWriteView() {
     d.print("WRITE");
     y += title_h + title_gap;
 
-    d.setTextColor(APP_COLOR_LABEL, BLACK);
-    for (int i = 0; i < uid_line_count; ++i) {
+    if (show_route) {
+        d.setTextSize(1);
+        d.setTextColor(APP_COLOR_LABEL, BLACK);
+        for (int i = 0; i < uid_line_count; ++i) {
+            d.setCursor(x, y);
+            d.print(uid_lines[i]);
+            y += 8 + (i + 1 < uid_line_count ? 1 : 0);
+        }
+        d.setTextColor(APP_COLOR_HINT, BLACK);
         d.setCursor(x, y);
-        d.print(uid_lines[i]);
-        y += uid_h;
-        if (i + 1 < uid_line_count) {
-            y += uid_line_gap;
+        d.print("->");
+        y += 8 + 2;
+        d.setTextColor(APP_COLOR_VALUE, BLACK);
+        for (int i = 0; i < dst_line_count; ++i) {
+            d.setCursor(x, y);
+            d.print(dst_lines[i]);
+            y += 8 + (i + 1 < dst_line_count ? 1 : 0);
+        }
+    } else {
+        d.setTextColor(APP_COLOR_LABEL, BLACK);
+        for (int i = 0; i < uid_line_count; ++i) {
+            d.setCursor(x, y);
+            d.print(uid_lines[i]);
+            y += uid_h;
+            if (i + 1 < uid_line_count) {
+                y += uid_line_gap;
+            }
         }
     }
     y += uid_gap;
@@ -2943,28 +3746,41 @@ static void drawWriteView() {
 
 static void drawHelpPage() {
     static const AppHelpLine kLines[] = {
-        appHelpTextColored("Reader/Writer", APP_COLOR_LABEL),
+        appHelpTextColored("Hub", APP_COLOR_LABEL),
+        appHelpKey('r', "READ"),
+        appHelpKey('w', "WRITE"),
+        appHelpKey('l', "LIST"),
+        appHelpKey('e', "EMU"),
+        appHelpBadge("ESC", "back to Hub / leave"),
+        appHelpTextColored("Reader", APP_COLOR_LABEL),
         appHelpKey('r', "scan until card found"),
-        appHelpKey('w', "open write setup"),
         appHelpKey('o', "toggle save history"),
-        appHelpKey('l', "open read history"),
         appHelpArrows("result / dump pages"),
         appHelpText("blk map: green=ok red=fail"),
-        appHelpKey('e', "open emulation setup"),
+        appHelpText("After read, status shows Done"),
         appHelpTextColored("History", APP_COLOR_LABEL),
         appHelpArrows("pick history item"),
         appHelpBadge("Enter", "open detail list"),
         appHelpArrows("scroll detail pages"),
         appHelpKey('r', "rename selected record"),
         appHelpBadge("Bksp", "delete selected record"),
-        appHelpBadge("ESC", "dump→read; detail→list→read"),
+        appHelpBadge("ESC", "dump→read; detail→list→hub"),
         appHelpTextColored("Write / Emulation", APP_COLOR_LABEL),
+        appHelpText("Open only from Hub (w / e)"),
         appHelpText("Same setup: saved card or custom"),
         appHelpText("Custom: type, UID, then text"),
+        appHelpText("Write list: any saved UID/dump"),
+        appHelpText("Partial dump OK; skip locked blks"),
+        appHelpText("Classic→CUID: UID + readable data"),
         appHelpText("Write end: WAIT→WRITE→OK screen"),
+        appHelpText("OK shows source UID -> target UID"),
+        appHelpKey('w', "leave write session"),
+        appHelpKey('e', "leave emulation"),
         appHelpText("Emu clones UID + full Type2 dump"),
-        appHelpText("Ultralight / NTAG only"),
-        appHelpText("Classic / DESFire not supported"),
+        appHelpText("Locked/Classic: UID-only emu + tip"),
+        appHelpText("Ultralight / NTAG full dump preferred"),
+        appHelpText("Editors: hold Bksp to delete"),
+        appHelpText("Editors: Fn+L clear field"),
         appHelpTextColored("Hardware", APP_COLOR_LABEL),
         appHelpText("Needs Unit NFC (ST25R3916)"),
         appHelpText("Not Unit RFID U031/0x28"),
@@ -3007,7 +3823,9 @@ static void drawNfcApp() {
     } else if (g_view == NfcView::EMU_PAYLOAD) {
         drawTitleBar(wizardBar("EMU DATA", "WRITE DATA"));
     }
-    if (g_view == NfcView::MAIN) {
+    if (g_view == NfcView::HUB) {
+        drawHubView();
+    } else if (g_view == NfcView::MAIN) {
         drawMainView();
     } else if (g_view == NfcView::HISTORY) {
         drawHistoryView();
@@ -3044,7 +3862,8 @@ void enterNfcApp() {
     g_read_scanning = false;
     g_emulation_on = false;
     g_emu_from_record = false;
-    g_emu_return_view = NfcView::MAIN;
+    g_emu_uid_only = false;
+    g_emu_return_view = NfcView::HUB;
     g_wizard = NfcWizardMode::None;
     g_emu_label = kDefaultWritePayload;
     g_emu_source_sel = 0;
@@ -3054,12 +3873,18 @@ void enterNfcApp() {
     g_emu_payload = kDefaultWritePayload;
     g_emu_edit_cursor = 0;
     g_write_memory.clear();
+    g_write_valid.clear();
+    g_write_uid_pages = false;
+    g_write_kind = WriteKind::Type2;
+    g_write_src_uid = "--";
+    g_write_dst_uid = "--";
     g_write_show_uid = "--";
     g_write_show_type = "--";
     g_write_show_line = "--";
     g_write_state = WriteSessionState::Idle;
     g_write_ok_msg = "write ok";
-    g_view = NfcView::MAIN;
+    g_view = NfcView::HUB;
+    g_hub_press_key = 0;
     g_operation = NfcOperation::NONE;
     g_result_page = 0;
     g_last_msg = "init...";
@@ -3096,6 +3921,7 @@ void enterNfcApp() {
     }
     g_last_msg = g_ready ? "ready (Unit NFC)" : "unit begin failed";
     pushLog(g_ready ? "> unit ready" : "> unit begin fail");
+    g_module_poll_ms = millis();
     drawNfcApp();
 }
 
@@ -3107,6 +3933,9 @@ void leaveNfcApp() {
     stopNfcEmulation();
     g_write_state = WriteSessionState::Idle;
     g_write_memory.clear();
+    g_write_valid.clear();
+    g_write_uid_pages = false;
+    g_bksp_repeat = false;
     g_nfc_a.deactivate();
     // 与 initialize 一致：释放注册态，避免下次 enter 时 unit 仍带旧 _manager。
     resetNfcUnitObjects();
@@ -3114,10 +3943,99 @@ void leaveNfcApp() {
     g_ready = false;
 }
 
+// Backspace 在矩阵上为 (x=13,y=0)；勿用 KEY_BACKSPACE(0x2a) 比对，会与 '*' 冲突。
+static bool isBackspaceHeld() {
+    for (const auto& p : M5Cardputer.Keyboard.keyList()) {
+        if (p.x == 13 && p.y == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void clearBkspRepeat() {
+    g_bksp_repeat = false;
+}
+
+static void startBkspRepeat() {
+    g_bksp_repeat = true;
+    g_bksp_since_ms = millis();
+    g_bksp_last_ms = g_bksp_since_ms;
+}
+
+static bool nfcEditorBackspaceOnce() {
+    if (g_view == NfcView::EMU_UID || g_view == NfcView::EMU_PAYLOAD) {
+        String& text = g_view == NfcView::EMU_UID ? g_emu_uid : g_emu_payload;
+        if (g_emu_edit_cursor <= 0) {
+            return false;
+        }
+        text.remove(g_emu_edit_cursor - 1, 1);
+        --g_emu_edit_cursor;
+        if (g_last_msg.startsWith("UID")) {
+            g_last_msg = "";
+        }
+        return true;
+    }
+    if (g_view == NfcView::RENAME) {
+        if (g_rename_cursor <= 0) {
+            return false;
+        }
+        g_rename_text.remove(g_rename_cursor - 1, 1);
+        --g_rename_cursor;
+        return true;
+    }
+    return false;
+}
+
+static bool nfcEditorClearField() {
+    if (g_view == NfcView::EMU_UID || g_view == NfcView::EMU_PAYLOAD) {
+        String& text = g_view == NfcView::EMU_UID ? g_emu_uid : g_emu_payload;
+        text = "";
+        g_emu_edit_cursor = 0;
+        if (g_last_msg.startsWith("UID")) {
+            g_last_msg = "";
+        }
+        return true;
+    }
+    if (g_view == NfcView::RENAME) {
+        g_rename_text = "";
+        g_rename_cursor = 0;
+        return true;
+    }
+    return false;
+}
+
+static void pollNfcBkspRepeat() {
+    if (!g_bksp_repeat) {
+        return;
+    }
+    if (g_help_visible ||
+        (g_view != NfcView::EMU_UID && g_view != NfcView::EMU_PAYLOAD &&
+         g_view != NfcView::RENAME) ||
+        !isBackspaceHeld()) {
+        clearBkspRepeat();
+        return;
+    }
+    const uint32_t now = millis();
+    if (now - g_bksp_since_ms < NFC_BKSP_REPEAT_DELAY_MS) {
+        return;
+    }
+    if (now - g_bksp_last_ms < NFC_BKSP_REPEAT_RATE_MS) {
+        return;
+    }
+    g_bksp_last_ms = now;
+    if (nfcEditorBackspaceOnce()) {
+        drawNfcApp();
+    } else {
+        clearBkspRepeat();
+    }
+}
+
 void updateNfcApp() {
     if (g_ready) {
         g_units.update();
     }
+    pollNfcBkspRepeat();
     if (g_emulation_on) {
         g_emu_a.update();
         const EmulationLayerA::State state = g_emu_a.state();
@@ -3136,6 +4054,8 @@ void updateNfcApp() {
         pollWriteSession();
         return;
     }
+    pollModuleLink();
+    pollHubPress();
     pollReadScan();
 }
 
@@ -3145,6 +4065,16 @@ void handleNfcApp(const Keyboard_Class::KeysState& status) {
         String& text = g_view == NfcView::EMU_UID ? g_emu_uid : g_emu_payload;
         const int max_len = g_view == NfcView::EMU_UID ? 29 : 120;
         if (status.fn) {
+            for (const char raw : status.word) {
+                const char c =
+                    (raw >= 'A' && raw <= 'Z') ? static_cast<char>(raw - 'A' + 'a') : raw;
+                if (c == 'l') {
+                    clearBkspRepeat();
+                    nfcEditorClearField();
+                    drawNfcApp();
+                    return;
+                }
+            }
             for (const uint8_t hid : status.hid_keys) {
                 if (hid == 0x52 || hid == 0x50) {
                     g_emu_edit_cursor = max(0, g_emu_edit_cursor - 1);
@@ -3161,17 +4091,16 @@ void handleNfcApp(const Keyboard_Class::KeysState& status) {
             return;
         }
         if (status.del) {
-            if (g_emu_edit_cursor > 0) {
-                text.remove(g_emu_edit_cursor - 1, 1);
-                --g_emu_edit_cursor;
-                if (g_last_msg.startsWith("UID")) {
-                    g_last_msg = "";
-                }
+            if (nfcEditorBackspaceOnce()) {
+                startBkspRepeat();
                 drawNfcApp();
+            } else {
+                clearBkspRepeat();
             }
             return;
         }
         if (status.enter) {
+            clearBkspRepeat();
             if (g_view == NfcView::EMU_UID) {
                 uint8_t uid[10]{};
                 uint8_t uid_len = 0;
@@ -3196,6 +4125,7 @@ void handleNfcApp(const Keyboard_Class::KeysState& status) {
             return;
         }
         if (status.space && text.length() < static_cast<unsigned>(max_len)) {
+            clearBkspRepeat();
             text = text.substring(0, g_emu_edit_cursor) + " " +
                    text.substring(g_emu_edit_cursor);
             ++g_emu_edit_cursor;
@@ -3205,15 +4135,12 @@ void handleNfcApp(const Keyboard_Class::KeysState& status) {
         }
         for (const char raw : status.word) {
             if (raw == '\b') {
-                if (g_emu_edit_cursor > 0) {
-                    text.remove(g_emu_edit_cursor - 1, 1);
-                    --g_emu_edit_cursor;
-                    if (g_last_msg.startsWith("UID")) {
-                        g_last_msg = "";
-                    }
+                if (nfcEditorBackspaceOnce()) {
+                    startBkspRepeat();
                 }
             } else if (raw != ' ' && raw >= 32 && raw <= 126 &&
                        text.length() < static_cast<unsigned>(max_len)) {
+                clearBkspRepeat();
                 text = text.substring(0, g_emu_edit_cursor) + raw +
                        text.substring(g_emu_edit_cursor);
                 ++g_emu_edit_cursor;
@@ -3228,6 +4155,16 @@ void handleNfcApp(const Keyboard_Class::KeysState& status) {
 
     if (g_view == NfcView::RENAME && !g_help_visible) {
         if (status.fn) {
+            for (const char raw : status.word) {
+                const char c =
+                    (raw >= 'A' && raw <= 'Z') ? static_cast<char>(raw - 'A' + 'a') : raw;
+                if (c == 'l') {
+                    clearBkspRepeat();
+                    nfcEditorClearField();
+                    drawNfcApp();
+                    return;
+                }
+            }
             // Cardputer 的 Fn+方向键以 HID 方向键上报；上下与左右都可移动光标。
             for (const uint8_t hid : status.hid_keys) {
                 if (hid == 0x52 || hid == 0x50) {
@@ -3245,14 +4182,16 @@ void handleNfcApp(const Keyboard_Class::KeysState& status) {
             return;
         }
         if (status.del) {
-            if (g_rename_cursor > 0) {
-                g_rename_text.remove(g_rename_cursor - 1, 1);
-                --g_rename_cursor;
+            if (nfcEditorBackspaceOnce()) {
+                startBkspRepeat();
                 drawNfcApp();
+            } else {
+                clearBkspRepeat();
             }
             return;
         }
         if (status.enter) {
+            clearBkspRepeat();
             NfcRecord* rec = selectedRecordMutable();
             if (rec != nullptr && g_rename_text.length() > 0) {
                 rec->name = g_rename_text;
@@ -3263,18 +4202,19 @@ void handleNfcApp(const Keyboard_Class::KeysState& status) {
             return;
         }
         if (status.space && g_rename_text.length() < NFC_NAME_MAX) {
+            clearBkspRepeat();
             g_rename_text = g_rename_text.substring(0, g_rename_cursor) + " " +
                             g_rename_text.substring(g_rename_cursor);
             ++g_rename_cursor;
         }
         for (const char raw : status.word) {
             if (raw == '\b') {
-                if (g_rename_cursor > 0) {
-                    g_rename_text.remove(g_rename_cursor - 1, 1);
-                    --g_rename_cursor;
+                if (nfcEditorBackspaceOnce()) {
+                    startBkspRepeat();
                 }
             } else if (raw != ' ' && raw >= 32 && raw <= 126 &&
                        g_rename_text.length() < NFC_NAME_MAX) {
+                clearBkspRepeat();
                 g_rename_text = g_rename_text.substring(0, g_rename_cursor) + raw +
                                 g_rename_text.substring(g_rename_cursor);
                 ++g_rename_cursor;
@@ -3284,9 +4224,11 @@ void handleNfcApp(const Keyboard_Class::KeysState& status) {
         return;
     }
 
+    clearBkspRepeat();
+
     int help_delta = getHelpNavDelta(status);
     if (g_help_visible) {
-        const int line_count = 29;
+        const int line_count = 33;
         const int pages = appHelpPageCount(line_count);
         g_help_page = applyHelpPageDelta(g_help_page, pages, help_delta);
         for (const char c : status.word) {
@@ -3328,14 +4270,14 @@ void handleNfcApp(const Keyboard_Class::KeysState& status) {
         drawNfcApp();
         return;
     } else if (g_view == NfcView::EMU_RECORD) {
-        const int count = emulatableRecordCount();
+        const int count = wizardRecordCount();
         if (help_delta != 0 && count > 0) {
             g_emu_record_sel = constrain(g_emu_record_sel + help_delta, 0, count - 1);
             drawNfcApp();
             return;
         }
         if (status.enter && count > 0) {
-            const NfcRecord* rec = emulatableRecordAt(g_emu_record_sel);
+            const NfcRecord* rec = wizardRecordAt(g_emu_record_sel);
             if (rec != nullptr) {
                 if (wizardIsWrite()) {
                     if (startWriteFromRecord(*rec)) {
@@ -3389,11 +4331,18 @@ void handleNfcApp(const Keyboard_Class::KeysState& status) {
             if (g_read_scanning) {
                 stopReadScan();
             }
+            g_hub_press_key = 0;
             g_help_visible = true;
             g_help_page = 0;
             drawNfcApp();
             return;
         }
+        if (g_view == NfcView::HUB &&
+            (c == 'r' || c == 'w' || c == 'l' || c == 'e')) {
+            beginHubPress(c);
+            return;
+        }
+        // r/w/l/e 进模块仅 Hub；其它页不响应这 4 个模块快捷键
         if (c == 'r' && g_view == NfcView::HISTORY) {
             const NfcRecord* rec = selectedRecord();
             if (rec != nullptr) {
@@ -3404,42 +4353,13 @@ void handleNfcApp(const Keyboard_Class::KeysState& status) {
             }
             return;
         }
-        if (c == 'e') {
-            if (g_view == NfcView::EMULATION) {
-                leaveEmulationView();
-                drawNfcApp();
-                return;
-            }
-            if (g_view == NfcView::MAIN || g_view == NfcView::HISTORY ||
-                g_view == NfcView::DETAIL) {
-                openWizard(NfcWizardMode::Emu);
-                drawNfcApp();
-                return;
-            }
+        if (c == 'e' && g_view == NfcView::EMULATION) {
+            leaveEmulationView();
+            drawNfcApp();
+            return;
         }
-        if (c == 'w') {
-            if (g_view == NfcView::WRITING) {
-                leaveWriteView();
-                drawNfcApp();
-                return;
-            }
-            if (g_view == NfcView::MAIN || g_view == NfcView::HISTORY ||
-                g_view == NfcView::DETAIL) {
-                openWizard(NfcWizardMode::Write);
-                drawNfcApp();
-                return;
-            }
-        }
-        if (c == 'l' && (g_view == NfcView::MAIN || g_view == NfcView::HISTORY ||
-                         g_view == NfcView::DETAIL)) {
-            if (g_read_scanning) {
-                stopReadScan();
-                g_last_msg = "scan cancelled";
-            }
-            if (g_view == NfcView::EMULATION) {
-                continue;
-            }
-            g_view = g_view == NfcView::MAIN ? NfcView::HISTORY : NfcView::MAIN;
+        if (c == 'w' && g_view == NfcView::WRITING) {
+            leaveWriteView();
             drawNfcApp();
             return;
         }
@@ -3465,12 +4385,13 @@ void handleNfcApp(const Keyboard_Class::KeysState& status) {
 }
 
 bool closeNfcHelp() {
+    clearBkspRepeat();
     if (g_help_visible) {
         g_help_visible = false;
         drawNfcApp();
         return true;
     }
-    // ESC：dump 页先回概览；再逐层关闭向导 / emulation / rename / detail，最后回 reader。
+    // ESC：dump 先回概览；再逐层关向导 / emu / rename / detail / read，最后回 Hub。
     if (g_view == NfcView::MAIN && g_result_page > 0) {
         g_result_page = 0;
         drawNfcApp();
@@ -3510,8 +4431,8 @@ bool closeNfcHelp() {
     if (g_view == NfcView::EMU_SOURCE) {
         g_wizard = NfcWizardMode::None;
         g_view = g_emu_return_view;
-        if (g_view != NfcView::MAIN && g_view != NfcView::HISTORY && g_view != NfcView::DETAIL) {
-            g_view = NfcView::MAIN;
+        if (!isNfcHomeView(g_view)) {
+            g_view = NfcView::HUB;
         }
         drawNfcApp();
         return true;
@@ -3526,8 +4447,12 @@ bool closeNfcHelp() {
         drawNfcApp();
         return true;
     }
-    if (g_view == NfcView::HISTORY) {
-        g_view = NfcView::MAIN;
+    if (g_view == NfcView::HISTORY || g_view == NfcView::MAIN) {
+        if (g_read_scanning) {
+            stopReadScan();
+        }
+        g_hub_press_key = 0;
+        g_view = NfcView::HUB;
         drawNfcApp();
         return true;
     }
@@ -3547,8 +4472,11 @@ void getNfcShotFeature(char* out, const size_t out_len) {
         feature = "help";
     } else {
         switch (g_view) {
-            case NfcView::MAIN:
+            case NfcView::HUB:
                 feature = "main";
+                break;
+            case NfcView::MAIN:
+                feature = "read";
                 break;
             case NfcView::HISTORY:
                 feature = "history";

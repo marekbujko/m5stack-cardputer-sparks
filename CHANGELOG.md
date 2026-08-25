@@ -6,6 +6,21 @@
 
 ---
 
+## 2026-08-25 — v1.14
+
+### 新增
+
+- **NFC Hub**：进入后先到主界面四格入口（`r` READ / `w` WRITE / `l` LIST / `e` EMU）；写卡与模拟仅从 Hub 开向导
+- **NFC 状态图标**：补充 `nfc_signal` / `active` / `emu` RGB565 资源
+- **图标烘焙**：Web `/bake_rgb565?new=1` 可只烘焙设备上尚无有效 `.rgb565` 的 PNG
+
+### 改进
+
+- **NFC**：Hub 导航、读卡 Done / 写卡 WAIT→OK 流程与截图同步；中英文文档与全部截图页对齐
+- **版本**：固件 / M5Burner / README 统一为 **v1.14**（`APP_VERSION` / `m5burner.json`）；`APP_UPDATE_TIME` → `2026.08.25`
+
+---
+
 ## 2026-08-22 — v1.13
 
 ### 新增

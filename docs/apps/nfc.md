@@ -8,13 +8,16 @@
 
 ## 截图
 
-**Reader / Dump**
+**Hub / Reader / Dump**
 
 <div class="shot-row">
 
-![nfc-main](/shots/app_exi2c_nfc_main.png)
-![nfc-read](/shots/app_exi2c_nfc_read.png)
+![nfc-main](/shots/exi2c_nfc_main_menu.png)
+![nfc-read](/shots/exi2c_nfc_read_ready.png)
+![nfc-done](/shots/exi2c_nfc_read_done.png)
 ![nfc-dump](/shots/app_exi2c_nfc_dump.png)
+![nfc-write_wait](/shots/exi2c_nfc_write_wait.png)
+![nfc-write_done](/shots/exi2c_nfc_write_done.png)
 
 </div>
 
@@ -64,13 +67,17 @@
 
 ## 界面
 
+进入 NFC 后先到**主界面（Hub）**；`r` / `w` / `l` / `e` 分别进入读、写、历史、模拟。写卡与模拟**只能从 Hub 进入**（向导选历史卡或自定义）。
+
 | 视图 | 说明 |
 |------|------|
+| Hub | 左侧模块状态；右侧四格：`r` READ / `w` WRITE / `l` LIST / `e` EMU |
 | Reader | 左侧状态图标；右侧大号 UID、ATQA/SAK、卡型、USR/TOT；`blk` 点阵与进度条对齐（绿=成功 / 红=失败）；翻页仅列出可读块 Hex |
 | History | 最近最多 12 条（GPS 风格列表 + 滚动条） |
-| Detail | 单条完整记录，可再写回卡片或模拟 |
+| Detail | 单条完整记录 |
 | Rename | 改历史条目名称 |
-| Emulation | 默认 NDEF 文本标签，或完整模拟历史中的 Type2 卡 |
+| Write | 从 Hub `w` 进入：选已存卡或自定义（卡型 / UID / 文本）后贴卡写入 |
+| Emulation | 从 Hub `e` 进入：克隆历史 Type2，或自定义 NDEF 文本标签 |
 
 ## 快捷键
 
@@ -79,14 +86,15 @@
 | 按键 | 作用 |
 |------|------|
 | `h` | Help |
-| `r` | Reader：扫描直到读到卡；History：重命名选中项 |
-| `w` | 把当前 payload 写入卡片（Detail 也可写） |
-| `o` | 开关「读卡自动进历史」 |
-| `l` | 打开 / 关闭 History |
-| `e` | Reader：默认 NDEF 文本模拟；History / Detail：用选中记录的 UID + 完整 dump 模拟；模拟中再按退出 |
-| ↑ ↓ 等 | Reader dump 翻页；History 选条目 |
+| Hub `r` / `w` / `l` / `e` | 进入 READ / WRITE / LIST / EMU |
+| Reader `r` | 扫描直到读到卡 |
+| Reader `o` | 开关「读卡自动进历史」 |
+| History `r` | 重命名选中项 |
+| History `Bksp` | 删除选中项 |
+| ↑ ↓ 等 | Reader dump 翻页；History / Detail 选条目或翻页 |
 | `Enter` | History → Detail |
-| `ESC` | 模拟 / Detail → History → Reader（再按回 Grove） |
+| 写卡 / 模拟中 `w` / `e` | 结束当前写卡会话 / 退出模拟 |
+| `ESC` | 子页逐步返回 Hub；Hub 再按回 Grove |
 
 默认写卡内容为 `Cardputer NFC`（NDEF Text）。受保护扇区无正确密钥时读 / 写会失败。
 
@@ -102,13 +110,14 @@
 
 ## 模拟范围
 
-- **支持**：MIFARE Ultralight 系列、NTAG 2xx（Type 2）。读卡时保存完整页镜像；History / Detail 按 `e` 按原 UID + 内存回放。
-- **不支持**：MIFARE Classic / Plus / DESFire 等（库只实现 Type2 监听）。此类记录会提示 `type not emulatable`。
+- **支持**：MIFARE Ultralight 系列、NTAG 2xx（Type 2）。读卡时保存完整页镜像；Hub `e` 可选历史卡按原 UID + 内存回放。
+- **不支持**：MIFARE Classic / Plus / DESFire 等（库只实现 Type2 监听）。此类记录会提示 `type not emulatable`（可仅模拟 UID 并提示）。
 
 ## 使用说明
 
-1. Unit NFC 插左侧 Grove，主菜单 `e` → `n`（或 `4`）。  
-2. `r` 贴卡扫描；成功后看 UID / 类型 / 密钥探测 / NDEF，箭头翻 dump。  
-3. `o` 控制是否自动记入 History；`l` 浏览，`Enter` 看详情，`r` 改名，`w` 写回，`e` 模拟。  
-4. Reader 下 `e` 开默认文本标签模拟；History / Detail 下 `e` 克隆已存 Type2 卡；再按 `e` 或 `ESC` 退出模拟。  
-5. 退出 App 会停扫描 / 模拟并释放 I2C。
+1. Unit NFC 插左侧 Grove，主菜单 `e` → `n`（或 `4`），进入 **NFC 主界面（Hub）**。  
+2. **各子模块只能从 Hub 进入**：`r` 读卡、`w` 写卡、`l` 历史、`e` 模拟。  
+3. Hub 按 `r` 进 Reader，自动准备扫描；贴卡后看 UID / 类型 / 密钥探测 / NDEF，箭头翻 dump；`o` 控制是否自动记入 History。  
+4. Hub 按 `l` 浏览历史，`Enter` 看详情，`r` 改名，`Bksp` 删除；`ESC` 回到 Hub。  
+5. Hub 按 `w` / `e` 开写卡或模拟向导（选已存卡或自定义卡型 / UID / 文本）；结束后按 `w` / `e` 或 `ESC` 回到 Hub。  
+6. 退出 App 会停扫描 / 模拟并释放 I2C。

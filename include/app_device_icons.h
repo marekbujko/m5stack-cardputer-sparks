@@ -65,5 +65,6 @@ bool deviceIconsAvailable();
 // 用 M5GFX 解码 PNG 并写入同名 .rgb565（黑底上的库输出，与屏上一致）
 bool bakePngToRgb565File(const char* png_path);
 
-// 批量烘焙 /icon 下所有子目录及 logo；返回成功个数
-int bakeAllPngIconsToRgb565();
+// 批量烘焙 /icon 下所有子目录及 logo；返回新烘焙成功个数。
+// only_new：已有有效 .rgb565 则跳过；out_skipped 非空时写入跳过个数。
+int bakeAllPngIconsToRgb565(bool only_new = false, int* out_skipped = nullptr);

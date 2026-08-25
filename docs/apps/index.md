@@ -86,7 +86,7 @@
 <div class="shot-row">
 
 ![exi2c-hub](/shots/app_exi2c_001.png)
-![nfc-main](/shots/app_exi2c_nfc_main.png)
+![nfc-main](/shots/exi2c_nfc_main_menu.png)
 ![gps-live](/shots/app_exi2c_gps_live.png)
 
 </div>

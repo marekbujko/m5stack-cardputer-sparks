@@ -383,7 +383,31 @@ bool bakePngToRgb565File(const char* png_path) {
     return hn == sizeof(hdr) && n == bytes;
 }
 
-static int bakePngFilesInDir(const char* dir) {
+// 已有合法 R565 头与像素长度则视为已 bake（only_new 时跳过）
+static bool rgb565FileValid(const char* rgb565_path) {
+    File f;
+    int w = 0;
+    int h = 0;
+    if (!openRgb565Image(rgb565_path, f, w, h)) {
+        return false;
+    }
+    f.close();
+    return true;
+}
+
+static bool bakeOnePng(const char* png_path, const bool only_new, int& skipped) {
+    if (only_new) {
+        char out_path[64];
+        if (pathReplaceExt(png_path, ".rgb565", out_path, sizeof(out_path)) &&
+            rgb565FileValid(out_path)) {
+            skipped++;
+            return false;
+        }
+    }
+    return bakePngToRgb565File(png_path);
+}
+
+static int bakePngFilesInDir(const char* dir, const bool only_new, int& skipped) {
     File root = LittleFS.open(dir);
     if (!root || !root.isDirectory()) {
         return 0;
@@ -402,11 +426,11 @@ static int bakePngFilesInDir(const char* dir) {
         }
         if (is_dir) {
             // 递归处理 /icon 下的所有子目录，新增目录无需再维护白名单
-            ok += bakePngFilesInDir(path);
+            ok += bakePngFilesInDir(path, only_new, skipped);
         } else {
             const char* dot = strrchr(path, '.');
             if (dot != nullptr && strcmp(dot, ".png") == 0) {
-                if (bakePngToRgb565File(path)) {
+                if (bakeOnePng(path, only_new, skipped)) {
                     ok++;
                 }
             }
@@ -417,21 +441,25 @@ static int bakePngFilesInDir(const char* dir) {
     return ok;
 }
 
-int bakeAllPngIconsToRgb565() {
+int bakeAllPngIconsToRgb565(const bool only_new, int* out_skipped) {
     // 整屏清黑：左上角作解码缓冲，下方提示进度（无 header）
     M5Cardputer.Display.fillScreen(BLACK);
     M5Cardputer.Display.setTextSize(2);
     M5Cardputer.Display.setTextColor(APP_COLOR_HINT, BLACK);
     M5Cardputer.Display.setCursor(4, DEVICE_ICON_NATIVE_PX + 8);
-    M5Cardputer.Display.print("Baking...");
+    M5Cardputer.Display.print(only_new ? "Baking new..." : "Baking...");
 
+    int skipped = 0;
     int ok = 0;
-    ok += bakePngFilesInDir("/icon");
-    if (LittleFS.exists("/logo_60.png") && bakePngToRgb565File("/logo_60.png")) {
+    ok += bakePngFilesInDir("/icon", only_new, skipped);
+    if (LittleFS.exists("/logo_60.png") && bakeOnePng("/logo_60.png", only_new, skipped)) {
         ok++;
     }
-    if (LittleFS.exists("/logo_50.png") && bakePngToRgb565File("/logo_50.png")) {
+    if (LittleFS.exists("/logo_50.png") && bakeOnePng("/logo_50.png", only_new, skipped)) {
         ok++;
+    }
+    if (out_skipped != nullptr) {
+        *out_skipped = skipped;
     }
     // 收尾整屏清掉图标残留，结果提示由 Config 处理器绘制
     M5Cardputer.Display.fillScreen(BLACK);
