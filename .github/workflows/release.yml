@@ -1,4 +1,4 @@
-# 推送 v* tag 时自动编译固件 + LittleFS，合并全镜像并发布 GitHub Release
+# 推送 v* tag 时自动编译固件 + LittleFS，合并全镜像并发布 GitHub Release（仅 merged.bin）
 name: Release
 
 on:
@@ -49,10 +49,8 @@ jobs:
           OUT="dist"
           mkdir -p "$OUT"
 
-          cp "$BUILD/firmware.bin" "$OUT/sparks-${TAG}-firmware.bin"
-          cp "$BUILD/littlefs.bin" "$OUT/sparks-${TAG}-littlefs.bin"
-
           # 合并 bootloader + 分区表 + app + LittleFS（StampS3 8MB / no_ota_8MB）
+          # 程序与 data 同步发布，Release 只上传 merged
           esptool.py --chip esp32s3 merge_bin \
             -o "$OUT/sparks-${TAG}-merged.bin" \
             --flash_mode qio \
@@ -62,7 +60,6 @@ jobs:
             0x8000 "$BUILD/partitions.bin" \
             0x10000 "$BUILD/firmware.bin" \
             0x340000 "$BUILD/littlefs.bin"
-
 
           ls -lh "$OUT"
 
@@ -89,8 +86,6 @@ jobs:
           body_path: release-body.md
           files: |
             dist/sparks-${{ steps.pkg.outputs.tag }}-merged.bin
-            dist/sparks-${{ steps.pkg.outputs.tag }}-firmware.bin
-            dist/sparks-${{ steps.pkg.outputs.tag }}-littlefs.bin
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

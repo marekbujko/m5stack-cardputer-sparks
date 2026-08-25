@@ -1,12 +1,18 @@
 ## 刷机说明
 
+> **烧录前请先备份**  
+> 整片刷写 `*-merged.bin` 会覆盖 Flash 中的程序与 LittleFS。设备上的 `config.json`、截图、游戏记录等用户文件都会被清空。  
+> 刷机前请通过 **Config**（`u`）打开 Web 页面：
+> - 导出 / 保存配置（设备列表、WiFi、Cursor token 等）
+> - 在 `/shots` 导出需要保留的截图
+
 ### 下载固件
 
 | 文件 | 用途 |
 |------|------|
-| `sparks-${TAG}-merged.bin` | 整片烧录（推荐首次刷机 / M5Burner），地址 `0x0` |
-| `sparks-${TAG}-firmware.bin` | 仅更新程序，地址 `0x10000` |
-| `sparks-${TAG}-littlefs.bin` | 仅更新资源（图标等），地址 `0x340000` |
+| `sparks-${TAG}-merged.bin` | 整片烧录（bootloader + 分区表 + 程序 + LittleFS），地址 `0x0` |
+
+程序与资源随版本同步，Release **只发布**合并镜像；日常升级也请刷整片。
 
 ### 刷写工具
 
@@ -28,28 +34,10 @@ USB 连接 Cardputer-ADV，确认串口后替换下方命令中的 `PORT`：
 
 ### 刷写指令
 
-**首次刷机 / 完全重置**（整片烧录，会格式化存储区）：
-
 ```bash
 esptool.py --chip esp32s3 --port PORT --baud 921600 write_flash \
   --flash_mode qio --flash_freq 80m --flash_size 8MB \
   0x0 sparks-${TAG}-merged.bin
-```
-
-**常规升级**（保留 WiFi、配置等用户数据，仅更新程序）：
-
-```bash
-esptool.py --chip esp32s3 --port PORT --baud 921600 write_flash \
-  --flash_mode qio --flash_freq 80m --flash_size 8MB \
-  0x10000 sparks-${TAG}-firmware.bin
-```
-
-**仅更新资源**（LittleFS，一般无需单独操作）：
-
-```bash
-esptool.py --chip esp32s3 --port PORT --baud 921600 write_flash \
-  --flash_mode qio --flash_freq 80m --flash_size 8MB \
-  0x340000 sparks-${TAG}-littlefs.bin
 ```
 
 ### PlatformIO 本地编译
@@ -59,8 +47,10 @@ pio run -e m5stack-cardputer -t upload      # 上传固件
 pio run -e m5stack-cardputer -t uploadfs    # 上传 LittleFS
 ```
 
+本地 `upload` 只写程序分区，一般会保留 LittleFS 里的用户数据；`uploadfs` / 整片 `merged` 则会覆盖文件系统。
+
 ### 常见问题
 
 - 如未识别设备，请确认已安装 USB 驱动（详见设备说明书）。
 - 刷写失败或设备启动异常，可按住设备按键复位后重试。
-- 建议升级前备份重要配置；完全重置请使用 `*-merged.bin`。
+- 刷完后若需恢复配置，把备份的 `config.json` 经 Config Web 或本地 `data/config.json` + `uploadfs` 写回设备。
