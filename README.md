@@ -6,8 +6,7 @@
 
 _该固件内容为全英文，英文缩写比较多，所以需要有良好的英语基础才能比较方便的使用。_
 
-
-<img alt="2026-07-17  cardputer adv-24-2000x2000" src="https://github.com/user-attachments/assets/2e922a2a-303a-48e4-aa7e-3d736752aa22" />
+<img width="1200" height="960" alt="coverx2_v1 10" src="https://github.com/user-attachments/assets/b020fbf6-61f3-4365-b8c8-c69beffaa65e" />
 
 
 <img width="1774" height="2591" alt="screenshots v1 10" src="https://github.com/user-attachments/assets/c3c07475-57c3-471c-a2ab-6f1c4f39d3f7" />
